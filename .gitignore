@@ -1,6 +1,1 @@
-/.direnv/
-/target/
-/build/
-/result
-/result-*
-/.data/
+build/
