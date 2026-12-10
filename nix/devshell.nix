@@ -24,6 +24,11 @@
               value = lib.makeSearchPath "lib/pkgconfig" [ (lib.getDev pkgs.alsa-lib) ];
             }
             {
+              # The system ALSA config routes "default" to PipeWire, and nixpkgs' libasound does not ship that plugin.
+              name = "ALSA_PLUGIN_DIR";
+              value = "${lib.getLib pkgs.pipewire}/lib/alsa-lib";
+            }
+            {
               # cpal links libasound dynamically and the devshell sets no RUNPATH.
               name = "RUSTFLAGS";
               value = "-C link-arg=-Wl,-rpath,${lib.getLib pkgs.alsa-lib}/lib";
