@@ -79,6 +79,21 @@ std::string icId(fcitx::InputContext *ic) {
   return buf;
 }
 
+std::string quoted(const std::string &text) {
+  std::string out = "\"";
+  for (char c : text) {
+    if (c == '\n') {
+      out += "\\n";
+    } else if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else {
+      out += c;
+    }
+  }
+  return out + "\"";
+}
+
 std::string context(fcitx::InputContext *ic, const char *kind) {
   const auto &st = ic->surroundingText();
   return "ic=" + icId(ic) + " program=" + ic->program() +
@@ -88,6 +103,7 @@ std::string context(fcitx::InputContext *ic, const char *kind) {
          " cursor=" + std::to_string(st.cursor()) +
          " anchor=" + std::to_string(st.anchor()) +
          " selectedBytes=" + std::to_string(st.selectedText().size()) +
+         " text=" + quoted(st.text()) +
          " caps=" + capabilities(ic->capabilityFlags());
 }
 
