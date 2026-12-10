@@ -91,12 +91,18 @@ try:
         in shell_eval("global.get_window_actors().map(a => a.meta_window.title).join()"),
         300,
     )
-    machine.sleep(3)
-    shell_eval(
-        "Main.overview.hide(); global.stage.set_key_focus(null);"
-        " global.display.focus_window.activate(global.get_current_time()); 1"
-    )
-    machine.sleep(2)
+    machine.sleep(5)
+    def focus_editor(_):
+        out = shell_eval(
+            "Main.overview.hide(); global.stage.set_key_focus(null);"
+            " global.display.focus_window.activate(global.get_current_time());"
+            " global.display.focus_window.title + ' ' + global.stage.key_focus"
+        )
+        machine.log(f"focus: {out}")
+        return "(true," in out and "out.txt" in out and "overview" not in out
+
+    retry(focus_editor, 120)
+    machine.sleep(5)
     machine.screenshot("editor")
 
     with subtest("hold F8, speak, pick the candidate"):
