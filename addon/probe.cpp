@@ -51,9 +51,10 @@ std::string capabilities(fcitx::CapabilityFlags f) {
   CAP(ClientSideUI)
   CAP(Preedit)
   CAP(ClientSideControlState)
-      CAP(Password) CAP(FormattedPreedit) CAP(ClientUnfocusCommit)
-          CAP(SurroundingText) CAP(Email) CAP(Digit) CAP(Url) CAP(Number)
-              CAP(Terminal) CAP(Multiline) CAP(Sensitive) CAP(KeyEventOrderFix)
+  CAP(Password)
+      CAP(FormattedPreedit) CAP(ClientUnfocusCommit) CAP(SurroundingText)
+          CAP(Email) CAP(Digit) CAP(Url) CAP(Number) CAP(Terminal)
+              CAP(Multiline) CAP(Sensitive) CAP(KeyEventOrderFix)
                   CAP(ReportKeyRepeat)
 #undef CAP
                       return out.empty()
@@ -114,7 +115,7 @@ private:
     PROBE_LOG() << "ProbeEvent "
                 << context(ic, event.isRelease() ? "release" : "press")
                 << " keycode=" << event.origKey().code()
-                << " sym=" << key.toString()
+                << " sym=" << fcitx::Key(key.sym()).toString()
                 << " states=" << states(key.states())
                 << " isRelease=" << (event.isRelease() ? 1 : 0);
 
