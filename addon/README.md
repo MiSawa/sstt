@@ -10,8 +10,8 @@ The action runs on press; the release is swallowed.
 
 | Key | Action |
 | --- | --- |
-| Super+F9 | `commitString("[sstt]")`, leaving any selection alone |
-| Super+F10 | `deleteSurroundingText` over the current selection (if the surrounding text is valid and non-empty), then `commitString("[sstt]")` |
-| Super+F11 | `commitString("[sstt-1]\n[sstt-2]")` |
+| F7 | `commitString("[sstt]")`, leaving any selection alone |
+| F8 | `deleteSurroundingText` over the current selection (if the surrounding text is valid and non-empty), then `commitString("[sstt]")` |
+| F9 | `commitString("[sstt-1]\n[sstt-2]")` |
 
 Build and run from the repository root: `probe-build`, then `probe-run`.

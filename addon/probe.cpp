@@ -114,8 +114,8 @@ public:
     simple(EventType::InputContextReset, "reset");
     simple(EventType::InputContextFocusIn, "focusin");
     simple(EventType::InputContextFocusOut, "focusout");
-    PROBE_LOG() << "sstt-probe ready: Super+F9 commit, Super+F10 "
-                   "replace selection, Super+F11 commit newline";
+    PROBE_LOG() << "sstt-probe ready: F7 commit, F8 replace selection, F9 "
+                   "commit newline";
   }
 
 private:
@@ -129,20 +129,17 @@ private:
                 << " states=" << states(key.states())
                 << " isRelease=" << (event.isRelease() ? 1 : 0);
 
-    if (!key.states().test(fcitx::KeyState::Super)) {
-      return;
-    }
     const auto sym = key.sym();
-    if (sym != FcitxKey_F9 && sym != FcitxKey_F10 && sym != FcitxKey_F11) {
+    if (sym != FcitxKey_F7 && sym != FcitxKey_F8 && sym != FcitxKey_F9) {
       return;
     }
     event.filterAndAccept();
     if (event.isRelease()) {
       return;
     }
-    if (sym == FcitxKey_F9) {
+    if (sym == FcitxKey_F7) {
       ic->commitString("[sstt]");
-    } else if (sym == FcitxKey_F10) {
+    } else if (sym == FcitxKey_F8) {
       const auto &st = ic->surroundingText();
       if (st.isValid() && st.cursor() != st.anchor()) {
         const int cursor = st.cursor();
