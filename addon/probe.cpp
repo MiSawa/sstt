@@ -11,6 +11,7 @@
 #include <fcitx/instance.h>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,23 +44,32 @@ std::string states(fcitx::KeyStates s) {
 }
 
 std::string capabilities(fcitx::CapabilityFlags f) {
+  using fcitx::CapabilityFlag;
+  static constexpr std::pair<CapabilityFlag, const char *> names[] = {
+      {CapabilityFlag::ClientSideUI, "ClientSideUI"},
+      {CapabilityFlag::Preedit, "Preedit"},
+      {CapabilityFlag::ClientSideControlState, "ClientSideControlState"},
+      {CapabilityFlag::Password, "Password"},
+      {CapabilityFlag::FormattedPreedit, "FormattedPreedit"},
+      {CapabilityFlag::ClientUnfocusCommit, "ClientUnfocusCommit"},
+      {CapabilityFlag::SurroundingText, "SurroundingText"},
+      {CapabilityFlag::Email, "Email"},
+      {CapabilityFlag::Digit, "Digit"},
+      {CapabilityFlag::Url, "Url"},
+      {CapabilityFlag::Number, "Number"},
+      {CapabilityFlag::Terminal, "Terminal"},
+      {CapabilityFlag::Multiline, "Multiline"},
+      {CapabilityFlag::Sensitive, "Sensitive"},
+      {CapabilityFlag::KeyEventOrderFix, "KeyEventOrderFix"},
+      {CapabilityFlag::ReportKeyRepeat, "ReportKeyRepeat"},
+  };
   std::string out;
-#define CAP(name)                                                              \
-  if (f.test(fcitx::CapabilityFlag::name)) {                                   \
-    out += out.empty() ? #name : "|" #name;                                    \
+  for (const auto &[flag, name] : names) {
+    if (f.test(flag)) {
+      out += out.empty() ? name : std::string("|") + name;
+    }
   }
-  CAP(ClientSideUI)
-  CAP(Preedit)
-  CAP(ClientSideControlState)
-  CAP(Password)
-      CAP(FormattedPreedit) CAP(ClientUnfocusCommit) CAP(SurroundingText)
-          CAP(Email) CAP(Digit) CAP(Url) CAP(Number) CAP(Terminal)
-              CAP(Multiline) CAP(Sensitive) CAP(KeyEventOrderFix)
-                  CAP(ReportKeyRepeat)
-#undef CAP
-                      return out.empty()
-      ? "none"
-      : out;
+  return out.empty() ? "none" : out;
 }
 
 std::string icId(fcitx::InputContext *ic) {
