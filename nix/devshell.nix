@@ -19,23 +19,57 @@
                 pkgs.kdePackages.extra-cmake-modules
               ];
             }
+            {
+              name = "PKG_CONFIG_PATH";
+              value = lib.makeSearchPath "lib/pkgconfig" [ (lib.getDev pkgs.alsa-lib) ];
+            }
+            {
+              # cpal links libasound dynamically and the devshell sets no RUNPATH.
+              name = "RUSTFLAGS";
+              value = "-C link-arg=-Wl,-rpath,${lib.getLib pkgs.alsa-lib}/lib";
+            }
           ];
           commands = [
             {
-              name = "probe-build";
+              name = "addon-build";
               help = "configure and build addon/ into $PRJ_ROOT/build";
               command = ''
                 cmake -S "$PRJ_ROOT/addon" -B "$PRJ_ROOT/build" && cmake --build "$PRJ_ROOT/build"
               '';
             }
             {
-              name = "probe-run";
-              help = "replace the running fcitx5 with one that also loads sstt-probe";
-              # The wrapper prefixes FCITX_ADDON_DIRS and suffixes XDG_DATA_DIRS with its own paths, so the probe stage dir goes in through the environment.
+              name = "addon-run";
+              help = "replace the running fcitx5 with one that also loads the sstt addon";
+              # The wrapper prefixes FCITX_ADDON_DIRS and suffixes XDG_DATA_DIRS with its own paths, so the addon stage dir goes in through the environment.
               command = ''
                 export FCITX_ADDON_DIRS="$PRJ_ROOT/build/stage/lib/fcitx5"
                 export XDG_DATA_DIRS="$PRJ_ROOT/build/stage/share:''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-                exec ${lib.getExe' fcitx5 "fcitx5"} -r --verbose=sstt-probe=5 "$@"
+                exec ${lib.getExe' fcitx5 "fcitx5"} -r --verbose=sstt=5 "$@"
+              '';
+            }
+            {
+              name = "daemon-run";
+              help = "run the daemon on the session bus (extra arguments go to `sstt-daemon run`, e.g. --wav FILE)";
+              command = ''
+                cargo run --manifest-path "$PRJ_ROOT/Cargo.toml" -p sstt-daemon -- run "$@"
+              '';
+            }
+            {
+              name = "whisper-model";
+              help = "download the ggml model into $PRJ_ROOT/.data (default: small; e.g. `whisper-model base`)";
+              command = ''
+                name="''${1:-small}"
+                mkdir -p "$PRJ_ROOT/.data"
+                [ -f "$PRJ_ROOT/.data/ggml-$name.bin" ] || curl -fL -o "$PRJ_ROOT/.data/ggml-$name.bin" \
+                  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$name.bin"
+              '';
+            }
+            {
+              name = "whisper-serve";
+              help = "serve $PRJ_ROOT/.data/ggml-<model>.bin on 127.0.0.1:8080/v1/audio/transcriptions (default model: small)";
+              command = ''
+                exec whisper-server -m "$PRJ_ROOT/.data/ggml-''${1:-small}.bin" --host 127.0.0.1 --port 8080 \
+                  --inference-path /v1/audio/transcriptions -l ja
               '';
             }
           ];
@@ -47,6 +81,10 @@
               gnumake
               pkg-config
               clang-tools
+              alsa-lib
+              whisper-cpp
+              curl
+              python3
               ;
           };
         };
