@@ -1,0 +1,5 @@
+newline_style = "Unix"
+
+unstable_features = true
+imports_granularity = "Crate"
+group_imports = "StdExternalCrate"
