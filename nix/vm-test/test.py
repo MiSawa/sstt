@@ -1,0 +1,166 @@
+from typing import Any
+
+UID = machine.succeed("id -u alice").strip()
+BUS = f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{UID}/bus XDG_RUNTIME_DIR=/run/user/{UID}"
+OUT = "/home/alice/out.txt"
+
+
+def as_alice(cmd):
+    return f"su - alice -c '{BUS} {cmd}'"
+
+
+def journal():
+    return machine.succeed(f"journalctl _UID={UID} --no-pager -o cat")
+
+
+def count(pattern):
+    return journal().count(pattern)
+
+
+def key_event(qcode, down):
+    qmp = machine.qmp_client
+    assert qmp is not None
+    args: Any = {
+        "events": [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}]
+    }
+    qmp.send("input-send-event", args)
+
+
+def hold_f8(ms):
+    machine.send_monitor_command(f"sendkey f8 {ms}")
+
+
+def wait_log(pattern, before, what):
+    machine.wait_until_succeeds(
+        f"test $(journalctl _UID={UID} --no-pager -o cat | grep -cF -- '{pattern}') -gt {before}",
+        timeout=60,
+    )
+    machine.log(f"saw: {what}")
+
+
+def save():
+    machine.send_key("ctrl-s")
+    machine.sleep(2)
+
+
+def shell_eval(js):
+    machine.succeed("cat > /tmp/shell.js <<'EOF'\n" + js + "\nEOF")
+    return machine.succeed(
+        as_alice(
+            'gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$(cat /tmp/shell.js)"'
+        )
+    )
+
+
+def saved_text():
+    return machine.succeed(f"cat {OUT}")
+
+
+def clear_document():
+    machine.send_key("ctrl-a")
+    machine.send_key("delete")
+    save()
+    assert saved_text() == "", saved_text()
+
+
+def dictate(wav, hold_ms=1500):
+    machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
+    n = count("aux: 録音中…")
+    hold_f8(hold_ms)
+    wait_log("aux: 録音中…", n, "recording")
+    return n
+
+
+try:
+    machine.wait_for_unit("whisper-server.service")
+    machine.wait_for_unit("display-manager.service")
+    machine.wait_for_file(f"/run/user/{UID}/wayland-0")
+    machine.wait_for_unit("default.target", "alice")
+    machine.wait_until_succeeds(
+        "journalctl _UID=" + UID + " --no-pager -o cat | grep -F 'sstt ready'", timeout=120
+    )
+    machine.wait_until_succeeds(
+        "journalctl _UID=" + UID + " --no-pager -o cat | grep -F 'sstt-daemon: serving'",
+        timeout=60,
+    )
+
+    machine.succeed(f"su - alice -c 'touch {OUT}'")
+    machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 setsid gnome-text-editor {OUT} >/dev/null 2>&1 &"))
+    machine.wait_until_succeeds("pgrep -u alice -f gnome-text-editor", timeout=60)
+    machine.sleep(3)
+    shell_eval(
+        "Main.overview.hide(); global.stage.set_key_focus(null);"
+        " global.display.focus_window.activate(global.get_current_time()); 1"
+    )
+    machine.sleep(2)
+    machine.screenshot("editor")
+
+    with subtest("hold F8, speak, pick the candidate"):
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate list shown")
+        machine.send_key("1")
+        machine.sleep(1)
+        machine.screenshot("committed")
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text, text
+
+    with subtest("silence commits nothing"):
+        clear_document()
+        dictate(silence, 1500)
+        wait_log("aux: 音声が聞き取れませんでした", 0, "no speech")
+        machine.sleep(1)
+        save()
+        assert saved_text() == "", saved_text()
+
+    with subtest("Esc while recording"):
+        clear_document()
+        c = count("1 candidate(s)")
+        t = count("文字起こし中")
+        idle = count("-> Idle")
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        key_event("f8", True)
+        wait_log("aux: 録音中…", n, "recording")
+        machine.send_key("esc")
+        wait_log("-> Idle", idle, "daemon back to Idle")
+        key_event("f8", False)
+        machine.sleep(5)
+        assert count("1 candidate(s)") == c
+        assert count("文字起こし中") == t
+        save()
+        assert saved_text() == "", saved_text()
+
+    with subtest("Esc while transcribing"):
+        machine.succeed("systemctl kill -s STOP whisper-server")
+        n = count("文字起こし中")
+        c = count("1 candidate(s)")
+        idle = count("-> Idle")
+        dictate(jfk, 1000)
+        wait_log("aux: 文字起こし中…", n, "transcribing")
+        machine.send_key("esc")
+        wait_log("-> Idle", idle, "daemon back to Idle")
+        machine.succeed("systemctl kill -s CONT whisper-server")
+        machine.sleep(5)
+        assert count("1 candidate(s)") == c
+        save()
+        assert saved_text() == "", saved_text()
+
+    with subtest("Esc while the candidate list is shown"):
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate list shown")
+        machine.send_key("esc")
+        machine.sleep(1)
+        machine.send_key("1")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "1", saved_text()
+
+    machine.log("daemon and fcitx5 journal:\n" + journal())
+except Exception:
+    machine.screenshot("failure")
+    machine.log("daemon and fcitx5 journal:\n" + machine.execute(f"journalctl _UID={UID} --no-pager -o cat")[1])
+    raise
