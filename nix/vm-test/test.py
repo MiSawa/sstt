@@ -86,13 +86,10 @@ try:
 
     machine.succeed(f"su - alice -c 'touch {OUT}'")
     machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 setsid gnome-text-editor {OUT} >/dev/null 2>&1 &"))
-    machine.wait_until_succeeds(
-        as_alice(
-            "gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval"
-            " global.display.focus_window.title"
-        )
-        + " | grep -F out.txt",
-        timeout=300,
+    retry(
+        lambda _: "out.txt"
+        in shell_eval("global.get_window_actors().map(a => a.meta_window.title).join()"),
+        300,
     )
     machine.sleep(3)
     shell_eval(
