@@ -207,6 +207,7 @@ private:
   }
 
   void onLost(fcitx::InputContext *ic) {
+    hotkeyDown_ = false;
     auto *session = active();
     if (session && (session->ic.get() == ic || session->ic.get() == nullptr)) {
       cancel();

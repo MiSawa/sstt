@@ -12,7 +12,26 @@ struct Response {
 pub fn parse_response(body: &str) -> Result<String> {
     let response: Response =
         serde_json::from_str(body).with_context(|| format!("unexpected response: {body}"))?;
-    Ok(response.text.trim().to_owned())
+    Ok(join_lines(&response.text))
+}
+
+fn join_lines(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let needs_space = out
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+            && line
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if needs_space {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 pub fn endpoint(base_url: &str) -> String {
@@ -80,6 +99,18 @@ mod tests {
         assert_eq!(
             parse_response("{\"text\": \" こんにちは。\\n\"}").unwrap(),
             "こんにちは。"
+        );
+    }
+
+    #[test]
+    fn segments_on_separate_lines_become_one_line() {
+        assert_eq!(
+            parse_response("{\"text\": \"もって、\\nこの夏の\"}").unwrap(),
+            "もって、この夏の"
+        );
+        assert_eq!(
+            parse_response("{\"text\": \"Hello\\nworld\"}").unwrap(),
+            "Hello world"
         );
     }
 
