@@ -12,8 +12,8 @@
         sox -n -r 16000 -c 1 -b 16 $out trim 0 3
       '';
       model = pkgs.fetchurl {
-        url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
-        hash = "sha256-YO1bw90U7qhWST0zQ0m0BXgt3K8AKNS130CINF+6Lv4=";
+        url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin";
+        hash = "sha256-vgfgSOHlma1GNByNKhNWRQl6U4IhZ4t6zdGxkZxuGyE=";
       };
       config = pkgs.writeText "sstt-config.toml" ''
         [stt]

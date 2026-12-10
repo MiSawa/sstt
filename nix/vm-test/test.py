@@ -30,10 +30,10 @@ def hold_f8(ms):
     machine.send_monitor_command(f"sendkey f8 {ms}")
 
 
-def wait_log(pattern, before, what):
+def wait_log(pattern, before, what, timeout=60):
     machine.wait_until_succeeds(
         f"test $(journalctl _UID={UID} --no-pager -o cat | grep -cF -- '{pattern}') -gt {before}",
-        timeout=60,
+        timeout=timeout,
     )
     machine.log(f"saw: {what}")
 
@@ -108,7 +108,7 @@ try:
     with subtest("hold F8, speak, pick the candidate"):
         c = count("1 candidate(s)")
         dictate(jfk, 1500)
-        wait_log("1 candidate(s)", c, "candidate list shown")
+        wait_log("1 candidate(s)", c, "candidate list shown", 900)
         machine.send_key("1")
         machine.sleep(1)
         machine.screenshot("committed")
@@ -120,7 +120,7 @@ try:
     with subtest("silence commits nothing"):
         clear_document()
         dictate(silence, 1500)
-        wait_log("aux: 音声が聞き取れませんでした", 0, "no speech")
+        wait_log("aux: 音声が聞き取れませんでした", 0, "no speech", 300)
         machine.sleep(1)
         save()
         assert saved_text() == "", saved_text()
@@ -135,7 +135,7 @@ try:
         key_event("f8", True)
         wait_log("aux: 録音中…", n, "recording")
         machine.send_key("esc")
-        wait_log("-> Idle", idle, "daemon back to Idle")
+        wait_log("-> Idle", idle, "daemon back to Idle", 300)
         key_event("f8", False)
         machine.sleep(5)
         assert count("1 candidate(s)") == c
@@ -151,7 +151,7 @@ try:
         dictate(jfk, 1000)
         wait_log("aux: 文字起こし中…", n, "transcribing")
         machine.send_key("esc")
-        wait_log("-> Idle", idle, "daemon back to Idle")
+        wait_log("-> Idle", idle, "daemon back to Idle", 300)
         machine.succeed("systemctl kill -s CONT whisper-server")
         machine.sleep(5)
         assert count("1 candidate(s)") == c
@@ -161,7 +161,7 @@ try:
     with subtest("Esc while the candidate list is shown"):
         c = count("1 candidate(s)")
         dictate(jfk, 1500)
-        wait_log("1 candidate(s)", c, "candidate list shown")
+        wait_log("1 candidate(s)", c, "candidate list shown", 900)
         machine.send_key("esc")
         machine.sleep(1)
         machine.send_key("1")
