@@ -51,11 +51,14 @@ pub async fn serve(source: Source, client: Client) -> Result<()> {
     let mut transcription: Option<JoinHandle<()>> = None;
 
     while let Some(event) = inbox.recv().await {
-        let (next, actions) = step(std::mem::replace(&mut state, State::Idle), event);
+        let (next, actions) = step(state.clone(), event);
         let id = match &next {
             State::Idle => 0,
             State::Recording { id, .. } | State::Transcribing { id, .. } => *id,
         };
+        if next != state {
+            eprintln!("sstt-daemon: {state:?} -> {next:?}");
+        }
         state = next;
         for action in actions {
             match action {

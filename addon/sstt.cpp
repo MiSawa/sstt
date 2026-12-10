@@ -284,6 +284,8 @@ private:
       showAux(ic, "音声が聞き取れませんでした", true);
       return;
     }
+    SSTT_LOG() << "session " << session << ": " << candidates.size()
+               << " candidate(s)";
     auto list = std::make_unique<fcitx::CommonCandidateList>();
     for (size_t i = 0; i < candidates.size(); ++i) {
       list->append<Candidate>(this, i, candidates[i]);
@@ -318,6 +320,7 @@ private:
 
   void showAux(fcitx::InputContext *ic, const std::string &text,
                bool transient = false) {
+    SSTT_LOG() << "aux: " << text;
     ic->inputPanel().reset();
     ic->inputPanel().setAuxUp(fcitx::Text(text));
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);

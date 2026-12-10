@@ -60,7 +60,7 @@
               command = ''
                 name="''${1:-small}"
                 mkdir -p "$PRJ_ROOT/.data"
-                [ -f "$PRJ_ROOT/.data/ggml-$name.bin" ] || curl -fL -o "$PRJ_ROOT/.data/ggml-$name.bin" \
+                [ -f "$PRJ_ROOT/.data/ggml-$name.bin" ] || curl -fSL --progress-bar -o "$PRJ_ROOT/.data/ggml-$name.bin" \
                   "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$name.bin"
               '';
             }
@@ -84,7 +84,6 @@
               alsa-lib
               whisper-cpp
               curl
-              python3
               ;
           };
         };
