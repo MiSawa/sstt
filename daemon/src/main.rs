@@ -1,0 +1,49 @@
+mod audio;
+mod config;
+mod daemon;
+mod session;
+mod stt;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+struct Cli {
+    /// Config file (default: $XDG_CONFIG_HOME/sstt/config.toml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve dev.sstt.Daemon1 on the session bus
+    Run {
+        /// Take the recording from this WAV file instead of the microphone
+        #[arg(long)]
+        wav: Option<PathBuf>,
+    },
+    /// Transcribe a WAV file and print the text
+    Transcribe { wav: PathBuf },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = config::load(&cli.config.unwrap_or_else(config::default_path))?;
+    let client = stt::Client::new(config.stt)?;
+    match cli.command {
+        Command::Run { wav } => {
+            let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);
+            daemon::serve(source, client).await
+        }
+        Command::Transcribe { wav } => {
+            let samples = audio::read_wav_16k(&wav)?;
+            println!("{}", client.transcribe(audio::encode_wav(&samples)?).await?);
+            Ok(())
+        }
+    }
+}

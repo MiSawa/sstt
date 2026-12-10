@@ -1,0 +1,97 @@
+use anyhow::{Context, Result, bail};
+use reqwest::multipart::{Form, Part};
+use serde::Deserialize;
+
+use crate::config::Stt;
+
+#[derive(Deserialize)]
+struct Response {
+    text: String,
+}
+
+pub fn parse_response(body: &str) -> Result<String> {
+    let response: Response =
+        serde_json::from_str(body).with_context(|| format!("unexpected response: {body}"))?;
+    Ok(response.text.trim().to_owned())
+}
+
+pub fn endpoint(base_url: &str) -> String {
+    format!("{}/audio/transcriptions", base_url.trim_end_matches('/'))
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    config: Stt,
+    api_key: Option<String>,
+}
+
+impl Client {
+    pub fn new(config: Stt) -> Result<Self> {
+        let api_key = config
+            .api_key_file
+            .as_ref()
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .map(|s| s.trim().to_owned())
+                    .with_context(|| format!("read {}", path.display()))
+            })
+            .transpose()?;
+        Ok(Self {
+            http: reqwest::Client::new(),
+            config,
+            api_key,
+        })
+    }
+
+    pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String> {
+        let form = Form::new()
+            .text("model", self.config.model.clone())
+            .text("language", self.config.language.clone())
+            .text("response_format", "json")
+            .part(
+                "file",
+                Part::bytes(wav)
+                    .file_name("audio.wav")
+                    .mime_str("audio/wav")?,
+            );
+        let mut request = self
+            .http
+            .post(endpoint(&self.config.base_url))
+            .multipart(form);
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.context("send transcription request")?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            bail!("transcription failed with {status}: {body}");
+        }
+        parse_response(&body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_trimmed() {
+        assert_eq!(
+            parse_response("{\"text\": \" こんにちは。\\n\"}").unwrap(),
+            "こんにちは。"
+        );
+    }
+
+    #[test]
+    fn a_body_without_text_is_an_error_that_shows_the_body() {
+        let error = parse_response("{\"error\": \"nope\"}").unwrap_err();
+        assert!(format!("{error:#}").contains("nope"));
+    }
+
+    #[test]
+    fn endpoint_ignores_a_trailing_slash() {
+        assert_eq!(endpoint("http://h/v1/"), "http://h/v1/audio/transcriptions");
+        assert_eq!(endpoint("http://h/v1"), "http://h/v1/audio/transcriptions");
+    }
+}
