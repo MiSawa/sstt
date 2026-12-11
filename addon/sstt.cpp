@@ -484,7 +484,9 @@ private:
     if (!press) {
       return;
     }
-    if (isSym(key, {FcitxKey_Escape})) {
+    if (isSym(key, {FcitxKey_Escape}) ||
+        (std::holds_alternative<Choosing>(state_) &&
+         isSym(key, {FcitxKey_BackSpace}))) {
       cancel();
     } else if (auto *choosing = std::get_if<Choosing>(&state_)) {
       onChoosingKey(*choosing, key);

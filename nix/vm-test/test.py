@@ -280,6 +280,26 @@ try:
         save()
         assert saved_text().strip() == "1", saved_text()
 
+    with subtest("Backspace on the inline candidate cancels like Esc"):
+        clear_document()
+        machine.send_chars("keep")
+        save()
+        assert saved_text().strip() == "keep", saved_text()
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.sleep(1)
+        assert "fellow" in machine.get_screen_text()
+        machine.send_key("backspace")
+        machine.sleep(1)
+        screen = machine.get_screen_text()
+        assert "fellow" not in screen, screen
+        save()
+        assert saved_text().strip() == "keep", saved_text()
+        machine.send_chars("!")
+        save()
+        assert saved_text().strip() == "keep!", saved_text()
+
     with subtest("the inline candidate is not committed when focus leaves"):
         clear_document()
         c = count("1 candidate(s)")
@@ -315,6 +335,24 @@ try:
         machine.sleep(1)
         save()
         assert saved_text().strip() == "keep", saved_text()
+
+    with subtest("Backspace on a candidate over a selection keeps the selection"):
+        select_back(4)
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.sleep(1)
+        assert "fellow" in machine.get_screen_text()
+        machine.send_key("backspace")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "keep", saved_text()
+        machine.send_chars("z")
+        save()
+        assert saved_text().strip() == "z", saved_text()
+        clear_document()
+        machine.send_chars("keep")
+        save()
 
     with subtest("confirming a candidate over a selection replaces the selection"):
         select_back(4)
