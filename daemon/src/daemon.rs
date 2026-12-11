@@ -97,7 +97,7 @@ pub async fn serve(
         )
         .build()
         .await?;
-    eprintln!("sstt-daemon: serving {NAME} at {PATH}");
+    log::info!("serving {NAME} at {PATH}");
 
     let transcriber = Arc::new(transcriber);
     let refiner = refiner.map(Arc::new);
@@ -160,7 +160,7 @@ pub async fn serve(
             | State::Refining { id, .. } => *id,
         };
         if next != state {
-            eprintln!("sstt-daemon: {state:?} -> {next:?}");
+            log::debug!("{state:?} -> {next:?}");
         }
         let stopped_recording =
             matches!(state, State::Recording { .. }) && matches!(next, State::Transcribing { .. });
@@ -227,7 +227,7 @@ pub async fn serve(
                             None => Ok(vec![]),
                         };
                         if let Err(e) = &outcome {
-                            eprintln!("sstt-daemon: refinement failed: {e:#}");
+                            log::warn!("refinement failed: {e:#}");
                         }
                         let outcome = outcome.map_err(|e| format!("{e:#}"));
                         let _ = events.send(Event::Refined { id, outcome });
@@ -245,7 +245,7 @@ pub async fn serve(
                             None => Err(anyhow::anyhow!("書き換えの LLM が設定されていません")),
                         };
                         if let Err(e) = &outcome {
-                            eprintln!("sstt-daemon: rewrite failed: {e:#}");
+                            log::warn!("rewrite failed: {e:#}");
                         }
                         let outcome = outcome.map_err(|e| format!("{e:#}"));
                         let _ = events.send(Event::Refined { id, outcome });
@@ -260,7 +260,7 @@ pub async fn serve(
     }
     drop(transcription);
     transcriber.shutdown().await;
-    eprintln!("sstt-daemon: stopped");
+    log::info!("stopped");
     Ok(())
 }
 
@@ -322,6 +322,6 @@ async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
         }
     };
     if let Err(e) = result {
-        eprintln!("sstt-daemon: emitting a signal to {to} failed: {e}");
+        log::warn!("emitting a signal to {to} failed: {e}");
     }
 }

@@ -192,7 +192,7 @@ fn open_stream(buffer: Samples) -> Result<(Stream, u32)> {
     let config = device.default_input_config().map_err(|e| anyhow!("{e}"))?;
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
-    let on_error = |e| eprintln!("capture stream error: {e}");
+    let on_error = |e| log::error!("capture stream error: {e}");
     let stream = match config.sample_format() {
         SampleFormat::F32 => build::<f32>(&device, config, buffer, channels, on_error),
         SampleFormat::I16 => build::<i16>(&device, config, buffer, channels, on_error),

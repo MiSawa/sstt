@@ -40,6 +40,10 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("sstt_daemon=info"))
+        .format_timestamp(None)
+        .format_target(false)
+        .init();
     let cli = Cli::parse();
     let config = config::load(&cli.config.unwrap_or_else(config::default_path))?;
     let glossary_file = config.glossary_file();

@@ -118,7 +118,7 @@ impl Process {
             .await
             .is_err()
         {
-            eprintln!("sstt-daemon: the worker did not exit after its stdin closed; killing it");
+            log::warn!("the worker did not exit after its stdin closed; killing it");
             kill_group(&self.child);
             let _ = self.child.kill().await;
         }
@@ -230,8 +230,8 @@ impl Supervisor {
             if let Event::Ready { model, .. } = &event {
                 let skipped = protocol::accepted_options(&self.config.options, model).skipped;
                 if !skipped.is_empty() {
-                    eprintln!(
-                        "sstt-daemon: the model {:?} does not take the options {skipped:?}; they are not sent",
+                    log::info!(
+                        "the model {:?} does not take the options {skipped:?}; they are not sent",
                         model.name
                     );
                 }
@@ -241,7 +241,7 @@ impl Supervisor {
             let before = name(&state);
             let (next, actions) = lifecycle::step(state, event, &self.policy);
             if name(&next) != before {
-                eprintln!("sstt-daemon: worker {}", name(&next));
+                log::debug!("worker {}", name(&next));
             }
             self.state = next;
             for action in actions {
@@ -282,14 +282,14 @@ impl Supervisor {
             }
             Action::Send(job) => {
                 if let Err(e) = self.send(job) {
-                    eprintln!("sstt-daemon: writing to the worker failed: {e:#}");
+                    log::error!("writing to the worker failed: {e:#}");
                     self.queue.push_back(Event::Exited);
                 }
             }
             Action::SendCancel(job) => {
                 let line = protocol::cancel_line(&request_id(job));
                 if let Err(e) = self.write(vec![line]) {
-                    eprintln!("sstt-daemon: writing to the worker failed: {e:#}");
+                    log::error!("writing to the worker failed: {e:#}");
                     self.queue.push_back(Event::Exited);
                 }
             }
@@ -370,7 +370,7 @@ impl Supervisor {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("sstt-daemon: worker: {line}");
+                log::info!("worker: {line}");
             }
         });
         let (writer, mut outgoing) = mpsc::unbounded_channel::<String>();
@@ -394,7 +394,7 @@ impl Supervisor {
                             None => continue,
                         },
                         Err(e) => {
-                            eprintln!("sstt-daemon: {e:#}");
+                            log::error!("{e:#}");
                             Event::Exited
                         }
                     },
@@ -433,7 +433,7 @@ fn event_of(message: Message) -> Option<Event> {
             outcome: Err(format!("the worker refused the audio: {error}")),
         },
         Message::Error { id: None, error } => {
-            eprintln!("sstt-daemon: the worker reported {error}");
+            log::error!("the worker reported {error}");
             Event::Exited
         }
         Message::Progress { .. } | Message::Other => return None,
