@@ -41,8 +41,15 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("sstt_daemon=info"))
-        .format_timestamp(None)
-        .format_target(false)
+        .format(|out, record| {
+            use std::io::Write;
+            match record.level() {
+                log::Level::Error | log::Level::Warn => {
+                    writeln!(out, "sstt-daemon: {}: {}", record.level(), record.args())
+                }
+                _ => writeln!(out, "sstt-daemon: {}", record.args()),
+            }
+        })
         .init();
     let cli = Cli::parse();
     let config = config::load(&cli.config.unwrap_or_else(config::default_path))?;
