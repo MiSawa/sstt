@@ -14,6 +14,36 @@
         },
         "version": "v1.7.4"
     },
+    "model-cohere-transcribe-2": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "model-cohere-transcribe-2",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "name": null,
+            "sha256": "sha256-HEzSnYVCQwWw+bCxa3MKFT42/Q3YDx5moPLxIMMcr3o=",
+            "type": "url",
+            "url": "https://huggingface.co/sakasegawa/cohere-transcribe-2.0-GGUF/resolve/2216e3e003943341daeebb0bdcd82cf9f749c188/cohere-transcribe-2.1B-v2.0-Q8_0.gguf"
+        },
+        "version": "2216e3e003943341daeebb0bdcd82cf9f749c188"
+    },
+    "model-cohere-transcribe-2-nano": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "model-cohere-transcribe-2-nano",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "name": null,
+            "sha256": "sha256-XGl8JVQE4t/ABsllANNNtnfyx1AXIGX1/x/zzpgvxnI=",
+            "type": "url",
+            "url": "https://huggingface.co/sakasegawa/cohere-transcribe-2.0-nano-GGUF/resolve/4155e4a616703c5ca9c62e75b3fb73c12abaaecf/cohere-transcribe-456M-v2.0-Q8_0.gguf"
+        },
+        "version": "4155e4a616703c5ca9c62e75b3fb73c12abaaecf"
+    },
     "model-haas-ja": {
         "cargoLock": null,
         "date": null,

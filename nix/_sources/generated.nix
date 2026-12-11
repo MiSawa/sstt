@@ -14,6 +14,22 @@
       sha256 = "sha256-Wd+5pKyzb+Kir/wUusvuKSD/Q1yxPMMUoIwT9munhg4=";
     };
   };
+  model-cohere-transcribe-2 = {
+    pname = "model-cohere-transcribe-2";
+    version = "2216e3e003943341daeebb0bdcd82cf9f749c188";
+    src = fetchurl {
+      url = "https://huggingface.co/sakasegawa/cohere-transcribe-2.0-GGUF/resolve/2216e3e003943341daeebb0bdcd82cf9f749c188/cohere-transcribe-2.1B-v2.0-Q8_0.gguf";
+      sha256 = "sha256-HEzSnYVCQwWw+bCxa3MKFT42/Q3YDx5moPLxIMMcr3o=";
+    };
+  };
+  model-cohere-transcribe-2-nano = {
+    pname = "model-cohere-transcribe-2-nano";
+    version = "4155e4a616703c5ca9c62e75b3fb73c12abaaecf";
+    src = fetchurl {
+      url = "https://huggingface.co/sakasegawa/cohere-transcribe-2.0-nano-GGUF/resolve/4155e4a616703c5ca9c62e75b3fb73c12abaaecf/cohere-transcribe-456M-v2.0-Q8_0.gguf";
+      sha256 = "sha256-XGl8JVQE4t/ABsllANNNtnfyx1AXIGX1/x/zzpgvxnI=";
+    };
+  };
   model-haas-ja = {
     pname = "model-haas-ja";
     version = "8cd7a68b89e6e602a8dbad980d0e048cdd998169";

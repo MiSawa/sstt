@@ -11,6 +11,14 @@ fetch.url = "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/$ver/Ha
 src.cmd = "git ls-remote https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF refs/heads/main | cut -f1"
 fetch.url = "https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF/resolve/$ver/Qwen3-ASR-0.6B-Q8_0.gguf"
 
+[model-cohere-transcribe-2]
+src.cmd = "git ls-remote https://huggingface.co/sakasegawa/cohere-transcribe-2.0-GGUF refs/heads/main | cut -f1"
+fetch.url = "https://huggingface.co/sakasegawa/cohere-transcribe-2.0-GGUF/resolve/$ver/cohere-transcribe-2.1B-v2.0-Q8_0.gguf"
+
+[model-cohere-transcribe-2-nano]
+src.cmd = "git ls-remote https://huggingface.co/sakasegawa/cohere-transcribe-2.0-nano-GGUF refs/heads/main | cut -f1"
+fetch.url = "https://huggingface.co/sakasegawa/cohere-transcribe-2.0-nano-GGUF/resolve/$ver/cohere-transcribe-456M-v2.0-Q8_0.gguf"
+
 [jfk-wav]
 src.manual = "v1.7.4"
 fetch.url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/$ver/samples/jfk.wav"
