@@ -137,7 +137,7 @@ pub struct Llm {
 }
 
 impl Llm {
-    /// Every key `[llm.rewrite]` leaves out takes the `[llm.candidates]` value, and the group is absent unless a base URL and a model result.
+    /// Every key `[llm.rewrite]` leaves out takes the `[llm.candidates]` value, except the system prompt, and the group is absent unless a base URL and a model result.
     pub fn rewrite_group(&self) -> Option<LlmGroup> {
         let own = self.rewrite.clone().unwrap_or_default();
         let base = self.candidates.as_ref();
@@ -150,9 +150,7 @@ impl Llm {
             extra_body: own
                 .extra_body
                 .or_else(|| base.and_then(|g| g.extra_body.clone())),
-            system_prompt: own
-                .system_prompt
-                .or_else(|| base.and_then(|g| g.system_prompt.clone())),
+            system_prompt: own.system_prompt,
             glossary_file: own
                 .glossary_file
                 .or_else(|| base.and_then(|g| g.glossary_file.clone())),
@@ -323,9 +321,13 @@ mod tests {
     const CANDIDATES: &str = "[llm.candidates]\nbase_url = \"http://h/v1\"\nmodel = \"m\"\napi_key_file = \"/k\"\nsystem_prompt = \"fix\"\ntotal_seconds = 9\n\n[llm.candidates.extra_body]\ntemperature = 0.2\n";
 
     #[test]
-    fn without_a_rewrite_table_the_rewrite_group_is_the_candidates_group() {
+    fn without_a_rewrite_table_the_rewrite_group_is_the_candidates_group_without_its_prompt() {
         let llm = parse(CANDIDATES).unwrap().llm;
-        assert_eq!(llm.rewrite_group(), llm.candidates);
+        let expected = llm.candidates.clone().map(|group| LlmGroup {
+            system_prompt: None,
+            ..group
+        });
+        assert_eq!(llm.rewrite_group(), expected);
         assert_eq!(parse("").unwrap().llm.rewrite_group(), None);
     }
 
