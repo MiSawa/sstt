@@ -20,6 +20,9 @@
         type = "worker"
         command = "${self'.packages.speech-cpp}/bin/speech"
         model = "${model}"
+
+        [recording]
+        max_seconds = 10
       '';
     in
     {

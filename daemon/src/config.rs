@@ -67,10 +67,27 @@ impl Default for Stt {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Recording {
+    pub max_seconds: f64,
+    pub silence_seconds: f64,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            max_seconds: 120.0,
+            silence_seconds: 15.0,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub stt: Stt,
+    pub recording: Recording,
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -149,6 +166,16 @@ mod tests {
     #[test]
     fn a_worker_without_a_model_file_is_refused() {
         assert!(parse("[stt]\ntype = \"worker\"\n").is_err());
+    }
+
+    #[test]
+    fn recording_section_overrides_one_limit_and_keeps_the_other() {
+        let config = parse("[recording]\nmax_seconds = 10\n").unwrap();
+        assert_eq!(config.recording.max_seconds, 10.0);
+        assert_eq!(
+            config.recording.silence_seconds,
+            Recording::default().silence_seconds
+        );
     }
 
     #[test]

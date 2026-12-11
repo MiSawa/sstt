@@ -14,6 +14,8 @@ use rubato::{Fft, FixedSync, Resampler, audioadapter_buffers::direct::Interleave
 
 pub const TARGET_RATE: u32 = 16_000;
 
+type Samples = Arc<Mutex<Vec<f32>>>;
+
 const GATE_WINDOW_MS: u32 = 20;
 const GATE_RMS_THRESHOLD: f32 = 0.01;
 const GATE_MIN_LOUD_WINDOWS: usize = 5;
@@ -40,16 +42,26 @@ pub fn resample_to_target(mono: &[f32], rate: u32) -> Result<Vec<f32>> {
     Ok(resampler.process_all(&input, mono.len(), None)?.take_data())
 }
 
-/// True when at least `GATE_MIN_LOUD_WINDOWS` windows of 20 ms have an RMS above the threshold.
-pub fn has_speech(samples_16k: &[f32]) -> bool {
-    let window = (TARGET_RATE * GATE_WINDOW_MS / 1000) as usize;
-    samples_16k
+fn has_loud_windows(samples: &[f32], rate: u32) -> bool {
+    let window = (rate * GATE_WINDOW_MS / 1000) as usize;
+    samples
         .chunks_exact(window)
         .filter(|w| {
             (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt() > GATE_RMS_THRESHOLD
         })
         .count()
         >= GATE_MIN_LOUD_WINDOWS
+}
+
+/// True when at least `GATE_MIN_LOUD_WINDOWS` windows of 20 ms have an RMS above the threshold.
+pub fn has_speech(samples_16k: &[f32]) -> bool {
+    has_loud_windows(samples_16k, TARGET_RATE)
+}
+
+/// True when the last `seconds` of `mono` hold no speech. A recording shorter than that is not silent yet.
+pub fn tail_is_silent(mono: &[f32], rate: u32, seconds: f64) -> bool {
+    let needed = (rate as f64 * seconds) as usize;
+    mono.len() >= needed && !has_loud_windows(&mono[mono.len() - needed..], rate)
 }
 
 pub fn encode_wav(samples_16k: &[f32]) -> Result<Vec<u8>> {
@@ -99,6 +111,8 @@ pub enum Recorder {
     Mic {
         stop: mpsc::Sender<()>,
         thread: JoinHandle<Result<(Vec<f32>, u32)>>,
+        buffer: Samples,
+        rate: u32,
     },
     Wav(std::path::PathBuf),
 }
@@ -111,10 +125,25 @@ impl Recorder {
                 let (stop, stop_rx) = mpsc::channel();
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
                 let thread = std::thread::spawn(move || capture(stop_rx, ready_tx));
-                ready_rx
+                let (buffer, rate) = ready_rx
                     .recv()
                     .map_err(|_| anyhow!("capture thread died"))??;
-                Ok(Self::Mic { stop, thread })
+                Ok(Self::Mic {
+                    stop,
+                    thread,
+                    buffer,
+                    rate,
+                })
+            }
+        }
+    }
+
+    /// A WAV source has no live audio and is never silent.
+    pub fn silent_for(&self, seconds: f64) -> bool {
+        match self {
+            Self::Wav(_) => false,
+            Self::Mic { buffer, rate, .. } => {
+                tail_is_silent(&buffer.lock().unwrap(), *rate, seconds)
             }
         }
     }
@@ -123,7 +152,7 @@ impl Recorder {
     pub fn finish(self) -> Result<Vec<f32>> {
         match self {
             Self::Wav(path) => read_wav_16k(&path),
-            Self::Mic { stop, thread } => {
+            Self::Mic { stop, thread, .. } => {
                 let _ = stop.send(());
                 let (mono, rate) = thread
                     .join()
@@ -136,13 +165,13 @@ impl Recorder {
 
 fn capture(
     stop: mpsc::Receiver<()>,
-    ready: mpsc::SyncSender<Result<()>>,
+    ready: mpsc::SyncSender<Result<(Samples, u32)>>,
 ) -> Result<(Vec<f32>, u32)> {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let (stream, rate) = match open_stream(buffer.clone()) {
-        Ok(opened) => {
-            let _ = ready.send(Ok(()));
-            opened
+        Ok((stream, rate)) => {
+            let _ = ready.send(Ok((buffer.clone(), rate)));
+            (stream, rate)
         }
         Err(e) => {
             let message = format!("{e:#}");
@@ -156,7 +185,7 @@ fn capture(
     Ok((samples, rate))
 }
 
-fn open_stream(buffer: Arc<Mutex<Vec<f32>>>) -> Result<(Stream, u32)> {
+fn open_stream(buffer: Samples) -> Result<(Stream, u32)> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| anyhow!("no default input device"))?;
@@ -177,7 +206,7 @@ fn open_stream(buffer: Arc<Mutex<Vec<f32>>>) -> Result<(Stream, u32)> {
 fn build<T>(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
-    buffer: Arc<Mutex<Vec<f32>>>,
+    buffer: Samples,
     channels: usize,
     on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream>
@@ -227,6 +256,16 @@ mod tests {
     fn silence_and_faint_noise_are_gated_out() {
         assert!(!has_speech(&vec![0.0; 16_000]));
         assert!(!has_speech(&tone(16_000, 1.0, 0.005)));
+    }
+
+    #[test]
+    fn the_tail_is_silent_only_when_it_is_long_enough_and_quiet() {
+        let mut samples = tone(16_000, 1.0, 0.3);
+        assert!(!tail_is_silent(&samples, 16_000, 0.5));
+        samples.extend(vec![0.0; 8_000]);
+        assert!(tail_is_silent(&samples, 16_000, 0.5));
+        assert!(!tail_is_silent(&samples, 16_000, 1.0));
+        assert!(!tail_is_silent(&samples[..4_000], 16_000, 0.5));
     }
 
     #[test]

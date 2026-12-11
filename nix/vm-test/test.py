@@ -70,6 +70,22 @@ def select_back(n):
     machine.sleep(1)
 
 
+def set_mode(mode):
+    n = count(f"config: mode={mode}")
+    machine.succeed(
+        "cat > /tmp/set-mode.sh <<'EOF'\n"
+        "gdbus call --session -d org.fcitx.Fcitx5 -o /controller"
+        " -m org.fcitx.Fcitx.Controller1.SetConfig"
+        ' "fcitx://config/addon/sstt" "<{\'Mode\': <\'$1\'>}>"\n'
+        "EOF"
+    )
+    machine.succeed(as_alice(f"sh /tmp/set-mode.sh {mode}"))
+    wait_log(f"config: mode={mode}", n, f"mode {mode}", 30)
+    conf = machine.succeed("cat /home/alice/.config/fcitx5/conf/sstt.conf")
+    machine.log(f"sstt.conf: {conf!r}")
+    assert ("\nMode=Toggle" in "\n" + conf) == (mode == "Toggle"), conf
+
+
 def dictate(wav, hold_ms=1500):
     machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
     n = count("aux: 録音中…")
@@ -245,6 +261,69 @@ try:
         machine.log(f"file content: {text!r}")
         assert "fellow Americans" in text, text
         assert "keep" not in text, text
+
+    with subtest("the daemon stops a recording at its limit when no release arrives"):
+        clear_document()
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        t = count("aux: 文字起こし中…")
+        c = count("1 candidate(s)")
+        d = count("the daemon ended the recording")
+        key_event("f8", True)
+        wait_log("aux: 録音中…", n, "recording")
+        wait_log("the daemon ended the recording", d, "daemon ended the recording", 60)
+        wait_log("aux: 文字起こし中…", t, "transcribing")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        key_event("f8", False)
+        machine.sleep(1)
+        machine.screenshot("daemon-limit")
+        screen = machine.get_screen_text()
+        assert "fellow" in screen, screen
+        machine.send_key("1")
+        machine.sleep(1)
+        save()
+        assert "fellow Americans" in saved_text(), saved_text()
+
+    with subtest("toggle: tap F8 to start, tap F8 again to stop, confirm the candidate"):
+        clear_document()
+        set_mode("Toggle")
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        t = count("aux: 文字起こし中…")
+        c = count("1 candidate(s)")
+        machine.send_key("f8")
+        wait_log("aux: 録音中…", n, "recording")
+        machine.sleep(3)
+        assert count("aux: 文字起こし中…") == t
+        machine.send_key("f8")
+        wait_log("aux: 文字起こし中…", t, "transcribing")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.sleep(1)
+        screen = machine.get_screen_text()
+        assert "fellow" in screen, screen
+        machine.send_key("1")
+        machine.sleep(1)
+        save()
+        assert "fellow Americans" in saved_text(), saved_text()
+
+    with subtest("toggle: holding F8 past the auto-repeat delay does not stop the recording"):
+        clear_document()
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        t = count("aux: 文字起こし中…")
+        c = count("1 candidate(s)")
+        hold_f8(2500)
+        wait_log("aux: 録音中…", n, "recording")
+        machine.sleep(3)
+        assert count("aux: 文字起こし中…") == t
+        machine.send_key("f8")
+        wait_log("aux: 文字起こし中…", t, "transcribing")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.send_key("1")
+        machine.sleep(1)
+        save()
+        assert "fellow Americans" in saved_text(), saved_text()
+        set_mode("PushToTalk")
 
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:

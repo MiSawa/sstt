@@ -1,19 +1,25 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
     task::JoinHandle,
+    time::Instant,
 };
 use zbus::{Connection, interface, message::Header};
 
 use crate::{
     audio::{Recorder, Source, has_speech},
+    config,
     session::{Action, Event, Signal, State, step},
     stt::Transcriber,
     worker::Job,
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
+const WATCHDOG_PERIOD: Duration = Duration::from_millis(250);
+
 pub const PATH: &str = "/dev/sstt/Daemon1";
 
 pub struct Interface {
@@ -36,7 +42,11 @@ impl Interface {
     }
 }
 
-pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
+pub async fn serve(
+    source: Source,
+    transcriber: Transcriber,
+    limits: config::Recording,
+) -> Result<()> {
     let (events, mut inbox) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()
         .name(NAME)
@@ -54,6 +64,8 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
     let mut state = State::Idle;
     let mut capture: Option<Recorder> = None;
     let mut transcription: Option<JoinHandle<()>> = None;
+    let mut recording_since = Instant::now();
+    let mut watchdog = tokio::time::interval(WATCHDOG_PERIOD);
 
     let mut transcribing_id = None;
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -67,6 +79,19 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
             },
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
+            _ = watchdog.tick() => match (&state, &capture) {
+                (State::Recording { id, .. }, Some(recorder)) => {
+                    let id = *id;
+                    if recording_since.elapsed().as_secs_f64() >= limits.max_seconds {
+                        Event::LimitReached { id }
+                    } else if recorder.silent_for(limits.silence_seconds) {
+                        Event::SilenceDetected { id }
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            },
             changed = async {
                 match ready.as_mut() {
                     Some(ready) => ready.changed().await,
@@ -103,7 +128,10 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
         for action in actions {
             match action {
                 Action::OpenCapture => match Recorder::open(&source) {
-                    Ok(recorder) => capture = Some(recorder),
+                    Ok(recorder) => {
+                        capture = Some(recorder);
+                        recording_since = Instant::now();
+                    }
                     Err(e) => {
                         let _ = events.send(Event::CaptureFailed {
                             id,
