@@ -16,6 +16,10 @@
               eval = "$PRJ_DATA_DIR/config";
             }
             {
+              name = "RUST_LOG";
+              value = "sstt_daemon=debug";
+            }
+            {
               name = "SSTT_CACHE_DIR";
               eval = "$PRJ_DATA_DIR/cache";
             }

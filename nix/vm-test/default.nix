@@ -43,7 +43,7 @@
         name = "sstt-vm-text-editor";
         enableOCR = true;
         nodes.machine =
-          { pkgs, ... }:
+          { pkgs, config, ... }:
           {
             imports = [ (pkgsOuter.path + "/nixos/tests/common/user-account.nix") ];
 
@@ -89,6 +89,11 @@
               "${pkgsOuter.gnome-shell}/bin/gnome-shell --unsafe-mode"
             ];
 
+            systemd.user.services."app-org.fcitx.Fcitx5@autostart".serviceConfig.ExecStart = [
+              ""
+              "${pkgs.lib.getExe' config.i18n.inputMethod.package "fcitx5"} --verbose=sstt=5"
+            ];
+
             environment.systemPackages = [
               pkgs.gnome-text-editor
               pkgs.foot
@@ -101,7 +106,10 @@
             };
 
             systemd.user.services.sstt-daemon = {
-              inherit (unit) description environment;
+              inherit (unit) description;
+              environment = unit.environment // {
+                RUST_LOG = "sstt_daemon=debug";
+              };
               wantedBy = [ "default.target" ];
               serviceConfig = {
                 ExecStart = unit.execStart;

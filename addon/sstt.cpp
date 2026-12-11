@@ -400,12 +400,12 @@ private:
 
   void logConfig() const {
     SSTT_DEBUG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
-               << " tap_ms=" << *config_.tapMilliseconds
-               << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey)
-               << " rewrite_hotkey="
-               << fcitx::Key::keyListToString(*config_.rewriteHotkey)
-               << " rewrite_on_selection="
-               << (*config_.rewriteOnSelection ? "on" : "off");
+                 << " tap_ms=" << *config_.tapMilliseconds
+                 << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey)
+                 << " rewrite_hotkey="
+                 << fcitx::Key::keyListToString(*config_.rewriteHotkey)
+                 << " rewrite_on_selection="
+                 << (*config_.rewriteOnSelection ? "on" : "off");
   }
 
   Session *active() {
@@ -596,8 +596,9 @@ private:
     if (selection && (rewriteKey || *config_.rewriteOnSelection)) {
       kind = Rewrite{selection->text, selection->atEdge, ""};
       if (selection->atEdge) {
-        SSTT_DEBUG() << "session " << id
-                   << ": the selection touches an end of the surrounding text";
+        SSTT_DEBUG()
+            << "session " << id
+            << ": the selection touches an end of the surrounding text";
       }
     }
     state_ =
@@ -720,7 +721,7 @@ private:
     }
     const bool window = windowOnly(transcribing->kind);
     SSTT_DEBUG() << "session " << session << ": " << candidates.size()
-               << " candidate(s), " << (window ? "window" : "inline");
+                 << " candidate(s), " << (window ? "window" : "inline");
     state_ = Choosing{{transcribing->ic, session, transcribing->kind},
                       std::move(candidates)};
     auto &choosing = std::get<Choosing>(state_);
@@ -736,7 +737,7 @@ private:
       choosing.candidates.push_back(std::move(candidate));
     }
     SSTT_DEBUG() << "session " << choosing.id << ": candidate added (total "
-               << choosing.candidates.size() << ")";
+                 << choosing.candidates.size() << ")";
     render(ic, choosing, ic->inputPanel().candidateList() != nullptr);
   }
 
