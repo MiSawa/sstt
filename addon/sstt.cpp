@@ -213,7 +213,8 @@ private:
   static bool eligible(fcitx::InputContext *ic) {
     const fcitx::CapabilityFlags blocked{fcitx::CapabilityFlag::Password,
                                          fcitx::CapabilityFlag::Sensitive};
-    return !ic->capabilityFlags().testAny(blocked) &&
+    return ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit) &&
+           !ic->capabilityFlags().testAny(blocked) &&
            ic->inputPanel().preedit().empty() &&
            ic->inputPanel().clientPreedit().empty();
   }

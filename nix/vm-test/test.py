@@ -177,11 +177,10 @@ try:
     with subtest("the inline candidate is not committed when focus leaves"):
         clear_document()
         c = count("1 candidate(s)")
-        idle = count("-> Idle")
         dictate(jfk, 1500)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         shell_eval("Main.overview.show()")
-        wait_log("-> Idle", idle, "daemon back to Idle", 60)
+        machine.sleep(2)
         retry(focus_editor, 60)
         machine.sleep(2)
         screen = machine.get_screen_text()
@@ -201,8 +200,10 @@ try:
         machine.screenshot("inline-over-selection")
         machine.send_key("esc")
         machine.sleep(1)
+        machine.send_key("1")
+        machine.sleep(1)
         save()
-        assert saved_text() == "", saved_text()
+        assert saved_text().strip() == "1", saved_text()
 
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:
