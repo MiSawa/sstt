@@ -107,6 +107,13 @@ struct Selection {
   bool atEdge;
 };
 
+struct Reported {
+  std::string text;
+  unsigned int cursor;
+  unsigned int anchor;
+  bool operator==(const Reported &) const = default;
+};
+
 bool windowOnly(const Kind &kind) {
   if (const auto *dictate = std::get_if<Dictate>(&kind)) {
     return dictate->overSelection;
@@ -248,9 +255,8 @@ public:
     handlers_.emplace_back(instance_->watchEvent(
         EventType::InputContextSurroundingTextUpdated,
         fcitx::EventWatcherPhase::PreInputMethod, [this](fcitx::Event &event) {
-          surroundingUpdated_ = static_cast<fcitx::InputContextEvent &>(event)
-                                    .inputContext()
-                                    ->watch();
+          onSurrounding(
+              static_cast<fcitx::InputContextEvent &>(event).inputContext());
         }));
     handlers_.emplace_back(instance_->watchEvent(
         EventType::InputContextReset, fcitx::EventWatcherPhase::PreInputMethod,
@@ -501,6 +507,22 @@ private:
     }
   }
 
+  void onSurrounding(fcitx::InputContext *ic) {
+    const auto &surrounding = ic->surroundingText();
+    if (!ic->hasFocus() || !surrounding.isValid()) {
+      return;
+    }
+    Reported now{surrounding.text(), surrounding.cursor(),
+                 surrounding.anchor()};
+    const bool echo = reported_ == now;
+    if (echo && reportedBy_.get() != ic) {
+      return;
+    }
+    reported_ = std::move(now);
+    reportedBy_ = ic->watch();
+    surroundingUpdated_ = ic->watch();
+  }
+
   static bool eligible(fcitx::InputContext *ic) {
     const fcitx::CapabilityFlags blocked{fcitx::CapabilityFlag::Password,
                                          fcitx::CapabilityFlag::Sensitive};
@@ -661,12 +683,13 @@ private:
       showAux(ic, "音声が聞き取れませんでした", true);
       return;
     }
+    const bool window = windowOnly(transcribing->kind);
     SSTT_LOG() << "session " << session << ": " << candidates.size()
-               << " candidate(s)";
+               << " candidate(s), " << (window ? "window" : "inline");
     state_ = Choosing{{transcribing->ic, session, transcribing->kind},
                       std::move(candidates)};
     auto &choosing = std::get<Choosing>(state_);
-    render(ic, choosing, windowOnly(choosing.kind));
+    render(ic, choosing, window);
   }
 
   void append(Choosing &choosing, std::vector<std::string> candidates) {
@@ -793,6 +816,8 @@ private:
   std::unique_ptr<fcitx::dbus::ServiceWatcher> watcher_;
   std::unique_ptr<fcitx::dbus::ServiceWatcherEntry> ownerWatch_;
   fcitx::TrackableObjectReference<fcitx::InputContext> surroundingUpdated_;
+  std::optional<Reported> reported_;
+  fcitx::TrackableObjectReference<fcitx::InputContext> reportedBy_;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, transcribingMatch_, instructionMatch_, startSlot_,
       stopSlot_;

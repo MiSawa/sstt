@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 UID = machine.succeed("id -u alice").strip()
@@ -93,6 +94,34 @@ def set_mode(mode):
     conf = machine.succeed("cat /home/alice/.config/fcitx5/conf/sstt.conf")
     machine.log(f"sstt.conf: {conf!r}")
     assert ("\nMode=Toggle" in "\n" + conf) == (mode == "Toggle"), conf
+
+
+def titles():
+    return shell_eval("global.get_window_actors().map(a => a.meta_window.title).join('|')")
+
+
+def activate(title):
+    def go(_):
+        out = shell_eval(
+            "Main.overview.hide(); let w = global.get_window_actors().map(a => a.meta_window)"
+            f".find(w => w.title.includes('{title}'));"
+            " if (w) { w.activate(global.get_current_time()); }"
+            " global.display.focus_window ? global.display.focus_window.title : 'none'"
+        )
+        machine.log(f"activate {title}: {out}")
+        return title in out
+
+    retry(go, 60)
+    machine.sleep(3)
+
+
+def recordings_started(kind):
+    return len(re.findall(rf"-> Recording \{{[^}}]*kind: {kind}", journal()))
+
+
+def dictations_sent(since):
+    sent = [json.loads(line) for line in mock_requests().splitlines()][since:]
+    return [b for b in sent if "<instruction>" not in b["messages"][-1]["content"]]
 
 
 def dictate(wav, hold_ms=1500, key="f8"):
@@ -665,6 +694,48 @@ try:
         text = saved_text()
         machine.log(f"file content: {text!r}")
         assert text.startswith("ZQLONG 0123456789 ") and text.rstrip().endswith("\nZQTAIL"), text
+
+    with subtest("a selection in another app is not taken as this app's selection"):
+        clear_document()
+        set_llm("ok")
+        set_rewrite_on_selection(True)
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        machine.succeed(as_alice("WAYLAND_DISPLAY=wayland-0 setsid foot >/dev/null 2>&1 &"))
+        retry(lambda _: "alice@machine" in titles(), 60)
+        activate("alice@machine")
+        requests = len(mock_requests().splitlines())
+        rewrites = recordings_started("Rewrite")
+        dictations = recordings_started("Dictate")
+        c = count("1 candidate(s), inline")
+        added = count("candidate added (total 2)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s), inline", c, "inline candidate in the second app", 240)
+        wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
+        assert recordings_started("Rewrite") == rewrites, "the other app's selection started a rewrite"
+        assert recordings_started("Dictate") == dictations + 1
+        assert len(rewrites_sent(requests)) == 0
+        sent = dictations_sent(requests)
+        assert len(sent) == 1, sent
+        user = sent[0]["messages"][-1]["content"]
+        machine.log(f"request: {user!r}")
+        assert "Quartz" not in user and "zebra" not in user, user
+        machine.send_key("ret")
+        machine.sleep(1)
+        machine.screenshot("second-app")
+        machine.succeed(as_alice("pkill -x foot"))
+        retry(lambda _: "alice@machine" not in titles(), 60)
+        retry(focus_editor, 120)
+        machine.sleep(2)
+
+    with subtest("back in the app that holds the selection, it is still taken"):
+        c = count("1 candidate(s), window")
+        rewrites = recordings_started("Rewrite")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s), window", c, "rewrite window shown", 900)
+        assert recordings_started("Rewrite") == rewrites + 1
+        machine.send_key("esc")
+        machine.sleep(1)
 
     with subtest("the mock got the selection and the instruction, and the journal holds neither"):
         sent = [json.loads(line) for line in mock_requests().splitlines()]

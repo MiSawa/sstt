@@ -88,6 +88,7 @@
 
             environment.systemPackages = [
               pkgs.gnome-text-editor
+              pkgs.foot
               pkgs.gnomeExtensions.kimpanel
             ];
 
