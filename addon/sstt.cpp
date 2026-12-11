@@ -1,14 +1,18 @@
+#include <algorithm>
 #include <cstdint>
 #include <fcitx-config/configuration.h>
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/dbus/bus.h>
+#include <fcitx-utils/dbus/message.h>
+#include <fcitx-utils/dbus/variant.h>
 #include <fcitx-utils/eventloopinterface.h>
 #include <fcitx-utils/i18n.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysymgen.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/trackableobject.h>
+#include <fcitx-utils/utf8.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
 #include <fcitx/addonmanager.h>
@@ -60,6 +64,8 @@ constexpr const char *kInterface = "dev.sstt.Daemon1";
 constexpr const char *kConfigFile = "conf/sstt.conf";
 constexpr uint64_t kCallTimeoutUsec = 5'000'000;
 constexpr uint64_t kAuxLifetimeUsec = 3'000'000;
+constexpr size_t kContextBeforeChars = 500;
+constexpr size_t kContextAfterChars = 200;
 
 struct Idle {};
 
@@ -72,6 +78,7 @@ struct Recording : Session {};
 struct Transcribing : Session {};
 struct Choosing : Session {
   std::vector<std::string> candidates;
+  size_t index = 0;
 };
 
 using State = std::variant<Idle, Recording, Transcribing, Choosing>;
@@ -107,6 +114,29 @@ bool stopsRecording(HotkeyMode mode, bool freshHotkeyPress, bool releasedHold) {
     return freshHotkeyPress;
   }
   return false;
+}
+
+std::string charSlice(const std::string &text, size_t from, size_t to) {
+  const size_t length = fcitx::utf8::length(text);
+  to = std::min(to, length);
+  from = std::min(from, to);
+  const auto offset = [&](size_t chars) {
+    return chars == 0 ? 0
+                      : static_cast<size_t>(
+                            fcitx::utf8::ncharByteLength(text.begin(), chars));
+  };
+  return text.substr(offset(from), offset(to) - offset(from));
+}
+
+int digitOf(const fcitx::Key &key) {
+  const auto sym = static_cast<uint32_t>(key.sym());
+  if (sym >= FcitxKey_1 && sym <= FcitxKey_9) {
+    return static_cast<int>(sym - FcitxKey_1);
+  }
+  if (sym >= FcitxKey_KP_1 && sym <= FcitxKey_KP_9) {
+    return static_cast<int>(sym - FcitxKey_KP_1);
+  }
+  return -1;
 }
 
 bool isSym(const fcitx::Key &key, std::initializer_list<uint32_t> syms) {
@@ -226,7 +256,9 @@ public:
       return;
     }
     auto *ic = choosing->ic.get();
+    const auto id = choosing->id;
     const auto text = choosing->candidates[index];
+    call("Cancel", id).send();
     finish(ic);
     if (ic && ic->hasFocus()) {
       ic->commitString(text);
@@ -296,11 +328,39 @@ private:
     }
     if (isSym(key, {FcitxKey_Escape})) {
       cancel();
-    } else if (std::holds_alternative<Choosing>(state_) &&
-               isSym(key, {FcitxKey_1, FcitxKey_KP_1, FcitxKey_Return,
-                           FcitxKey_KP_Enter, FcitxKey_space})) {
-      choose(0);
+    } else if (auto *choosing = std::get_if<Choosing>(&state_)) {
+      onChoosingKey(*choosing, key);
     }
+  }
+
+  void onChoosingKey(Choosing &choosing, const fcitx::Key &key) {
+    const bool shift = key.states().test(fcitx::KeyState::Shift);
+    if (isSym(key, {FcitxKey_Return, FcitxKey_KP_Enter})) {
+      choose(choosing.index);
+    } else if (isSym(key, {FcitxKey_ISO_Left_Tab}) ||
+               (shift && isSym(key, {FcitxKey_Tab}))) {
+      move(choosing, -1);
+    } else if (isSym(key, {FcitxKey_space, FcitxKey_Tab})) {
+      move(choosing, 1);
+    } else if (const int digit = digitOf(key); digit >= 0) {
+      choose(static_cast<size_t>(digit));
+    }
+  }
+
+  void move(Choosing &choosing, int step) {
+    auto *ic = choosing.ic.get();
+    if (!ic) {
+      return;
+    }
+    const auto last = static_cast<int>(choosing.candidates.size()) - 1;
+    const auto next =
+        std::clamp(static_cast<int>(choosing.index) + step, 0, last);
+    const bool window = ic->inputPanel().candidateList() != nullptr;
+    if (static_cast<size_t>(next) == choosing.index && window) {
+      return;
+    }
+    choosing.index = static_cast<size_t>(next);
+    render(ic, choosing, true);
   }
 
   void onLost(fcitx::InputContext *ic) {
@@ -341,15 +401,15 @@ private:
                                surrounding.cursor() != surrounding.anchor();
     state_ = Recording{{ic->watch(), id, overSelection}};
     showAux(ic, "録音中…");
-    startSlot_ = call("Start", id)
-                     .callAsync(kCallTimeoutUsec,
-                                [this, id](fcitx::dbus::Message &reply) {
-                                  if (reply.isError()) {
-                                    onFailed(id, "デーモンに接続できません: " +
-                                                     reply.errorMessage());
-                                  }
-                                  return true;
-                                });
+    auto start = call("Start", id);
+    start << contextOf(ic);
+    startSlot_ = start.callAsync(
+        kCallTimeoutUsec, [this, id](fcitx::dbus::Message &reply) {
+          if (reply.isError()) {
+            onFailed(id, "デーモンに接続できません: " + reply.errorMessage());
+          }
+          return true;
+        });
   }
 
   uint64_t beginTranscribing() {
@@ -393,7 +453,32 @@ private:
     finish(ic);
   }
 
+  using Context =
+      std::vector<fcitx::dbus::DictEntry<std::string, fcitx::dbus::Variant>>;
+
+  Context contextOf(fcitx::InputContext *ic) const {
+    std::string before, after;
+    const auto &surrounding = ic->surroundingText();
+    if (surroundingUpdated_.get() == ic && surrounding.isValid()) {
+      const auto low = std::min(surrounding.cursor(), surrounding.anchor());
+      const auto high = std::max(surrounding.cursor(), surrounding.anchor());
+      before = charSlice(
+          surrounding.text(),
+          low > kContextBeforeChars ? low - kContextBeforeChars : 0, low);
+      after = charSlice(surrounding.text(), high, high + kContextAfterChars);
+    }
+    Context context;
+    context.emplace_back("before", fcitx::dbus::Variant(std::move(before)));
+    context.emplace_back("after", fcitx::dbus::Variant(std::move(after)));
+    return context;
+  }
+
   void onCandidates(uint64_t session, std::vector<std::string> candidates) {
+    if (auto *choosing = std::get_if<Choosing>(&state_);
+        choosing && choosing->id == session) {
+      append(*choosing, std::move(candidates));
+      return;
+    }
     auto *transcribing = std::get_if<Transcribing>(&state_);
     if (!transcribing || transcribing->id != session) {
       return;
@@ -410,24 +495,52 @@ private:
     }
     SSTT_LOG() << "session " << session << ": " << candidates.size()
                << " candidate(s)";
-    ic->inputPanel().reset();
-    if (transcribing->overSelection) {
+    state_ = Choosing{{transcribing->ic, session, transcribing->overSelection},
+                      std::move(candidates)};
+    auto &choosing = std::get<Choosing>(state_);
+    render(ic, choosing, choosing.overSelection);
+  }
+
+  void append(Choosing &choosing, std::vector<std::string> candidates) {
+    auto *ic = choosing.ic.get();
+    if (!ic || candidates.empty()) {
+      return;
+    }
+    for (auto &candidate : candidates) {
+      choosing.candidates.push_back(std::move(candidate));
+    }
+    SSTT_LOG() << "session " << choosing.id << ": candidate added (total "
+               << choosing.candidates.size() << ")";
+    render(ic, choosing, ic->inputPanel().candidateList() != nullptr);
+  }
+
+  void render(fcitx::InputContext *ic, const Choosing &choosing, bool window) {
+    auto &panel = ic->inputPanel();
+    panel.reset();
+    const auto count = choosing.candidates.size();
+    if (count > 1) {
+      panel.setAuxUp(fcitx::Text(std::to_string(choosing.index + 1) + "/" +
+                                 std::to_string(count)));
+    }
+    if (window) {
       auto list = std::make_unique<fcitx::CommonCandidateList>();
-      for (size_t i = 0; i < candidates.size(); ++i) {
-        list->append<Candidate>(this, i, candidates[i]);
+      list->setPageSize(static_cast<int>(std::max<size_t>(count, 5)));
+      for (size_t i = 0; i < count; ++i) {
+        list->append<Candidate>(this, i, choosing.candidates[i]);
       }
-      ic->inputPanel().setCandidateList(std::move(list));
-    } else {
+      list->setGlobalCursorIndex(static_cast<int>(choosing.index));
+      panel.setCandidateList(std::move(list));
+    }
+    if (!choosing.overSelection) {
+      const auto &current = choosing.candidates[choosing.index];
       fcitx::Text preedit;
-      preedit.append(candidates.front(), {fcitx::TextFormatFlag::Underline,
-                                          fcitx::TextFormatFlag::DontCommit});
-      preedit.setCursor(static_cast<int>(candidates.front().size()));
-      ic->inputPanel().setClientPreedit(preedit);
+      preedit.append(current, {fcitx::TextFormatFlag::Underline,
+                               fcitx::TextFormatFlag::DontCommit});
+      preedit.setCursor(static_cast<int>(current.size()));
+      panel.setClientPreedit(preedit);
       ic->updatePreedit();
     }
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
-    state_ = Choosing{{transcribing->ic, session, transcribing->overSelection},
-                      std::move(candidates)};
   }
 
   void onFailed(uint64_t session, const std::string &message) {
