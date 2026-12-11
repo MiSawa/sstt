@@ -579,6 +579,36 @@ mod tests {
     }
 
     #[test]
+    fn a_start_while_refining_drops_the_old_sessions_late_results() {
+        let (state, _) = step(refining(1), start(2));
+        for event in [
+            Event::Refined {
+                id: 1,
+                outcome: Ok(vec!["late".into()]),
+            },
+            Event::Refined {
+                id: 1,
+                outcome: Err("late".into()),
+            },
+            Event::Cancel { id: 1 },
+        ] {
+            assert_eq!(step(state.clone(), event), (recording(2), vec![]));
+        }
+        let (state, _) = step(state, Event::Stop { id: 2 });
+        assert_eq!(
+            step(
+                state,
+                Event::Refined {
+                    id: 1,
+                    outcome: Ok(vec!["late".into()])
+                }
+            )
+            .0,
+            transcribing(2)
+        );
+    }
+
+    #[test]
     fn stop_and_the_limit_do_nothing_while_refining() {
         assert_eq!(
             step(refining(1), Event::Stop { id: 1 }),
