@@ -71,6 +71,7 @@ const fcitx::LogCategory &ssttLog() {
   return category;
 }
 #define SSTT_LOG() FCITX_LOGC(ssttLog, Info)
+#define SSTT_DEBUG() FCITX_LOGC(ssttLog, Debug)
 
 constexpr const char *kService = "dev.sstt.Daemon1";
 constexpr const char *kPath = "/dev/sstt/Daemon1";
@@ -398,7 +399,7 @@ private:
   }
 
   void logConfig() const {
-    SSTT_LOG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
+    SSTT_DEBUG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
                << " tap_ms=" << *config_.tapMilliseconds
                << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey)
                << " rewrite_hotkey="
@@ -595,7 +596,7 @@ private:
     if (selection && (rewriteKey || *config_.rewriteOnSelection)) {
       kind = Rewrite{selection->text, selection->atEdge, ""};
       if (selection->atEdge) {
-        SSTT_LOG() << "session " << id
+        SSTT_DEBUG() << "session " << id
                    << ": the selection touches an end of the surrounding text";
       }
     }
@@ -689,7 +690,7 @@ private:
       return;
     }
     rewrite->instruction = instruction;
-    SSTT_LOG() << "session " << session << ": instruction heard";
+    SSTT_DEBUG() << "session " << session << ": instruction heard";
     showAux(transcribing->ic.get(), instructionAux(instruction), false, true);
   }
 
@@ -718,7 +719,7 @@ private:
       return;
     }
     const bool window = windowOnly(transcribing->kind);
-    SSTT_LOG() << "session " << session << ": " << candidates.size()
+    SSTT_DEBUG() << "session " << session << ": " << candidates.size()
                << " candidate(s), " << (window ? "window" : "inline");
     state_ = Choosing{{transcribing->ic, session, transcribing->kind},
                       std::move(candidates)};
@@ -734,7 +735,7 @@ private:
     for (auto &candidate : candidates) {
       choosing.candidates.push_back(std::move(candidate));
     }
-    SSTT_LOG() << "session " << choosing.id << ": candidate added (total "
+    SSTT_DEBUG() << "session " << choosing.id << ": candidate added (total "
                << choosing.candidates.size() << ")";
     render(ic, choosing, ic->inputPanel().candidateList() != nullptr);
   }
@@ -820,7 +821,7 @@ private:
   void showAux(fcitx::InputContext *ic, const std::string &text,
                bool transient = false, bool sensitive = false) {
     if (!sensitive) {
-      SSTT_LOG() << "aux: " << text;
+      SSTT_DEBUG() << "aux: " << text;
     }
     ic->inputPanel().reset();
     ic->inputPanel().setAuxUp(fcitx::Text(text));
