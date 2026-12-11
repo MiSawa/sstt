@@ -1,5 +1,8 @@
 import json
+import os
 import re
+import subprocess
+import time
 from typing import Any
 
 UID = machine.succeed("id -u alice").strip()
@@ -156,6 +159,71 @@ def set_llm(mode):
 
 def mock_requests():
     return machine.succeed("cat /tmp/mock-requests.jsonl 2>/dev/null || true")
+
+
+def pointer_events(*events):
+    qmp = machine.qmp_client
+    assert qmp is not None
+    args: Any = {"events": list(events)}
+    qmp.send("input-send-event", args)
+
+
+def mouse_to(x, y):
+    width, height = map(int, re.findall(r"\d+", shell_eval("global.stage.width + 'x' + global.stage.height"))[:2])
+    pointer_events(
+        {"type": "abs", "data": {"axis": "x", "value": x * 32767 // width}},
+        {"type": "abs", "data": {"axis": "y", "value": y * 32767 // height}},
+    )
+
+
+def button(down):
+    pointer_events({"type": "btn", "data": {"down": down, "button": "left"}})
+
+
+def click(x, y, times=1):
+    mouse_to(x, y)
+    time.sleep(0.2)
+    for _ in range(times):
+        button(True)
+        time.sleep(0.03)
+        button(False)
+        time.sleep(0.05)
+
+
+def drag(x0, y0, x1, y1):
+    mouse_to(x0, y0)
+    time.sleep(0.2)
+    button(True)
+    for i in range(1, 11):
+        mouse_to(x0 + (x1 - x0) * i // 10, y0 + (y1 - y0) * i // 10)
+        time.sleep(0.05)
+    button(False)
+
+
+def word_box(word):
+    path = os.path.join(machine.out_dir, "word-box.png")
+    tsv = ""
+    mouse_to(640, 600)
+    for _ in range(5):
+        machine.sleep(1)
+        machine.screenshot(path)
+        tsv = subprocess.run(["tesseract", path, "-", "tsv"], capture_output=True, text=True, check=True).stdout
+        for row in tsv.splitlines()[1:]:
+            fields = row.split("\t")
+            if len(fields) == 12 and fields[11].strip() == word:
+                left, top, width, height = map(int, fields[6:10])
+                return left, top, width, height
+    raise Exception(f"{word!r} not found on the screen:\n{tsv}")
+
+
+def drag_over(word):
+    left, top, width, height = word_box(word)
+    drag(left + 2, top + height // 2, left + width - 1, top + height // 2)
+
+
+def click_on(word, times=1):
+    left, top, width, height = word_box(word)
+    click(left + width // 2, top + height // 2, times)
 
 
 try:
@@ -702,6 +770,72 @@ try:
         assert count("aux: 書き換えるには") == shown + 1
         save()
         assert saved_text().strip() == "abc", saved_text()
+
+    for how, select in [
+        ("a drag", lambda: drag_over("Quartz")),
+        ("a double-click", lambda: click_on("Quartz", 2)),
+        ("Ctrl+A", lambda: machine.send_key("ctrl-a")),
+    ]:
+        with subtest(f"a selection made by {how} after a reported one is not rewritten as the older one"):
+            clear_document()
+            machine.send_chars("alpha Quartz zebra beta")
+            select_back(4)
+            select()
+            machine.sleep(1)
+            machine.screenshot("unreported-selection")
+            shown = count("aux: 書き換えるには")
+            started = count("-> Recording")
+            missing = count("no selection:")
+            hold_f8(1500, "f9")
+            wait_log("aux: 書き換えるには", shown, f"rewrite refused over {how}", 30)
+            machine.sleep(2)
+            assert count("-> Recording") == started
+            assert count("no selection:") > missing
+            save()
+            assert saved_text().strip() == "alpha Quartz zebra beta", saved_text()
+
+    with subtest("a drag adjusted with Shift+arrow is reported and rewritten"):
+        clear_document()
+        machine.send_chars("alpha Quartz zebra beta")
+        machine.sleep(1)
+        machine.send_key("end")
+        set_llm("ok")
+        drag_over("zebra")
+        machine.send_key("shift-left")
+        machine.sleep(1)
+        requests = len(mock_requests().splitlines())
+        c = count("1 candidate(s), window")
+        dictate(jfk, 1500, "f9")
+        wait_log("1 candidate(s), window", c, "rewrite over the adjusted drag", 900)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "alpha Quartz ZQREWRITEa beta", saved_text()
+        sent = rewrites_sent(requests)
+        assert len(sent) == 1 and "<selection>zebr</selection>" in sent[0]["messages"][-1]["content"], sent
+
+    with subtest("a click after a drag dictates at the click instead of rewriting the dragged text"):
+        clear_document()
+        machine.send_chars("alpha Quartz zebra beta")
+        machine.sleep(1)
+        machine.send_key("end")
+        set_llm("ok")
+        drag_over("Quartz")
+        click_on("beta")
+        machine.sleep(1)
+        rewrites = recordings_started("Rewrite")
+        dictations = recordings_started("Dictate")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate after the click", 900)
+        assert recordings_started("Rewrite") == rewrites, "the dragged text was taken as the selection"
+        assert recordings_started("Dictate") == dictations + 1
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.startswith("alpha Quartz zebra b") and "fellow" in text, text
 
     with subtest("a failed rewrite is reported and the selection is left alone"):
         clear_document()
