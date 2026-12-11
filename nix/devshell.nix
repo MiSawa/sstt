@@ -85,7 +85,7 @@
               help = "run the GNOME VM test with this user's KVM, which the nix build sandbox cannot use (output in $PRJ_ROOT/.data/vm-out)";
               command = ''
                 set -euo pipefail
-                driver=$(nix build --no-link --print-out-paths "$PRJ_ROOT#checks.${pkgs.stdenv.hostPlatform.system}.vm-text-editor.driver")
+                driver=$(nix build --no-link --print-out-paths "$PRJ_ROOT#packages.${pkgs.stdenv.hostPlatform.system}.vm-text-editor.driver")
                 rm -rf "$PRJ_ROOT/.data/vm-out"
                 mkdir -p "$PRJ_ROOT/.data/vm-out"
                 "$driver/bin/nixos-test-driver" --output_directory "$PRJ_ROOT/.data/vm-out" "$@"
