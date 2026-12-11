@@ -64,6 +64,8 @@ struct Choice {
     delta: Option<Delta>,
     #[serde(default)]
     message: Option<Delta>,
+    #[serde(default)]
+    finish_reason: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -103,6 +105,27 @@ pub fn parse_piece(data: &str) -> Option<Piece> {
         reasoning: non_empty_text(&delta.reasoning_content).is_some()
             || non_empty_text(&delta.reasoning).is_some(),
     })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Finish {
+    Stop,
+    Cut(String),
+    Missing,
+}
+
+pub fn parse_finish(data: &str) -> Option<String> {
+    let completion: Completion = serde_json::from_str(data).ok()?;
+    let choice = completion.choices?.into_iter().next()?;
+    Some(choice.finish_reason?.as_str()?.to_owned()).filter(|r| !r.is_empty())
+}
+
+fn finish_of(reason: Option<String>) -> Finish {
+    match reason {
+        None => Finish::Missing,
+        Some(r) if r == "stop" => Finish::Stop,
+        Some(r) => Finish::Cut(r),
+    }
 }
 
 pub fn strip_think(text: &str) -> String {
@@ -231,24 +254,32 @@ impl Client {
     pub async fn refine(&self, before: &str, after: &str, raw: &str) -> Result<Vec<String>> {
         let system = self.system_prompt();
         let user = user_message(before, after, raw);
-        let reply = timeout(
+        let (reply, finish) = timeout(
             seconds(self.group.total_seconds),
             self.complete(&system, &user),
         )
         .await
         .map_err(|_| anyhow!("timed out"))??;
+        if let Finish::Cut(reason) = finish {
+            log::warn!("llm output was cut off ({reason}), dropping the candidates");
+            return Ok(vec![]);
+        }
         Ok(split_candidates(&strip_think(&reply), raw))
     }
 
     pub async fn rewrite(&self, selection: &str, instruction: &str) -> Result<Vec<String>> {
         let system = self.system_prompt();
         let user = rewrite_message(selection, instruction);
-        let reply = timeout(
+        let (reply, finish) = timeout(
             seconds(self.group.total_seconds),
             self.complete(&system, &user),
         )
         .await
         .map_err(|_| anyhow!("timed out"))??;
+        if let Finish::Cut(reason) = finish {
+            log::warn!("llm output was cut off ({reason}), rewrite failed");
+            bail!("llm output was cut off ({reason})");
+        }
         let result = strip_think(&reply);
         Ok(if result.is_empty() {
             vec![]
@@ -265,7 +296,7 @@ impl Client {
         request.send().await.context("send request")
     }
 
-    async fn complete(&self, system: &str, user: &str) -> Result<String> {
+    async fn complete(&self, system: &str, user: &str) -> Result<(String, Finish)> {
         let started = Instant::now();
         let first_token = started + seconds(self.group.first_token_seconds);
         let streaming = build_body(&self.group, system, user, true)?;
@@ -293,20 +324,24 @@ impl Client {
     }
 }
 
-async fn read_whole(response: reqwest::Response) -> Result<String> {
+async fn read_whole(response: reqwest::Response) -> Result<(String, Finish)> {
     let status = response.status();
     if !status.is_success() {
         bail!("llm returned {status}");
     }
     let body = response.text().await.context("read body")?;
     let piece = parse_piece(&body).ok_or_else(|| anyhow!("unreadable completion"))?;
-    Ok(piece.content)
+    Ok((piece.content, finish_of(parse_finish(&body))))
 }
 
-async fn read_stream(mut response: reqwest::Response, first_token: Instant) -> Result<String> {
+async fn read_stream(
+    mut response: reqwest::Response,
+    first_token: Instant,
+) -> Result<(String, Finish)> {
     let mut parser = SseParser::default();
     let mut reply = String::new();
     let mut seen_token = false;
+    let mut reason: Option<String> = None;
     loop {
         let chunk = if seen_token {
             response.chunk().await
@@ -322,7 +357,10 @@ async fn read_stream(mut response: reqwest::Response, first_token: Instant) -> R
         };
         for payload in payloads {
             if payload.trim() == "[DONE]" {
-                return Ok(reply);
+                return Ok((reply, finish_of(reason)));
+            }
+            if let Some(r) = parse_finish(&payload) {
+                reason = Some(r);
             }
             if let Some(piece) = parse_piece(&payload) {
                 seen_token |= piece.is_token();
@@ -330,7 +368,7 @@ async fn read_stream(mut response: reqwest::Response, first_token: Instant) -> R
             }
         }
         if chunk.is_none() {
-            return Ok(reply);
+            return Ok((reply, finish_of(reason)));
         }
     }
 }
@@ -579,6 +617,90 @@ mod tests {
         })
         .unwrap();
         assert_eq!(own.system_prompt(), "mine");
+    }
+
+    fn cut_body(streaming: bool, reason: &str) -> String {
+        let finish = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(",\"finish_reason\":{reason}")
+        };
+        if streaming {
+            server::http(
+                "200 OK",
+                "text/event-stream",
+                &format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"one\\n---\\ntw\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}}{finish}}}]}}\n\ndata: [DONE]\n\n"
+                ),
+            )
+        } else {
+            server::http(
+                "200 OK",
+                "application/json",
+                &format!(
+                    "{{\"choices\":[{{\"message\":{{\"content\":\"one\\n---\\ntw\"}}{finish}}}]}}"
+                ),
+            )
+        }
+    }
+
+    async fn cut_server(stream_ok: bool, reason: &'static str) -> String {
+        server::serve(move |streaming| {
+            Some(if streaming && !stream_ok {
+                server::http("400 Bad Request", "application/json", "{}")
+            } else {
+                cut_body(streaming, reason)
+            })
+        })
+        .await
+    }
+
+    fn with_url(url: String) -> LlmGroup {
+        LlmGroup {
+            base_url: url,
+            ..group(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_reply_gives_no_candidates_and_fails_a_rewrite() {
+        for stream_ok in [true, false] {
+            let url = cut_server(stream_ok, "\"length\"").await;
+            let refiner = Client::new(with_url(url.clone())).unwrap();
+            assert!(refiner.refine("", "", "raw").await.unwrap().is_empty());
+            let rewriter = Client::rewriter(with_url(url)).unwrap();
+            let error = format!("{:#}", rewriter.rewrite("s", "i").await.unwrap_err());
+            assert!(error.contains("length"), "{error}");
+            assert!(!error.contains("tw"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_finish_reason_or_with_null_or_stop_is_accepted() {
+        for stream_ok in [true, false] {
+            for reason in ["", "null", "\"stop\""] {
+                let url = cut_server(stream_ok, reason).await;
+                let refiner = Client::new(with_url(url.clone())).unwrap();
+                assert_eq!(
+                    refiner.refine("", "", "raw").await.unwrap(),
+                    vec!["one", "tw"]
+                );
+                let rewriter = Client::rewriter(with_url(url)).unwrap();
+                assert_eq!(rewriter.rewrite("s", "i").await.unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_finish_reason_is_read_from_the_first_choice() {
+        let reason = |data| parse_finish(data);
+        assert_eq!(
+            reason("{\"choices\":[{\"finish_reason\":\"length\"}]}").as_deref(),
+            Some("length")
+        );
+        assert_eq!(reason("{\"choices\":[{\"finish_reason\":null}]}"), None);
+        assert_eq!(reason("{\"choices\":[]}"), None);
+        assert_eq!(finish_of(Some("stop".into())), Finish::Stop);
     }
 
     #[tokio::test]
