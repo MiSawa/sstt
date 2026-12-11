@@ -79,7 +79,6 @@ def dictate(wav, hold_ms=1500):
 
 
 try:
-    machine.wait_for_unit("whisper-server.service")
     machine.wait_for_unit("display-manager.service")
     machine.wait_for_file(f"/run/user/{UID}/wayland-0")
     machine.wait_for_unit("default.target", "alice")
@@ -89,6 +88,11 @@ try:
     machine.wait_until_succeeds(
         "journalctl _UID=" + UID + " --no-pager -o cat | grep -F 'sstt-daemon: serving'",
         timeout=60,
+    )
+    machine.log("cpu flags: " + machine.succeed("grep -o -w -E 'avx2|fma|f16c|bmi2' /proc/cpuinfo | sort | uniq -c"))
+    machine.wait_until_succeeds(
+        "journalctl _UID=" + UID + " --no-pager -o cat | grep -F 'sstt-daemon: worker ready'",
+        timeout=300,
     )
 
     machine.succeed(f"su - alice -c 'touch {OUT}'")
@@ -156,19 +160,33 @@ try:
         assert saved_text() == "", saved_text()
 
     with subtest("Esc while transcribing"):
-        machine.succeed("systemctl kill -s STOP whisper-server")
+        machine.succeed("pkill -STOP -f 'speech worker'")
         n = count("文字起こし中")
         c = count("1 candidate(s)")
         idle = count("-> Idle")
+        ready = count("sstt-daemon: worker ready")
         dictate(jfk, 1000)
         wait_log("aux: 文字起こし中…", n, "transcribing")
         machine.send_key("esc")
         wait_log("-> Idle", idle, "daemon back to Idle", 300)
-        machine.succeed("systemctl kill -s CONT whisper-server")
+        wait_log("sstt-daemon: worker ready", ready, "worker killed and started again", 300)
         machine.sleep(5)
         assert count("1 candidate(s)") == c
         save()
         assert saved_text() == "", saved_text()
+
+    with subtest("the next dictation works after the worker is killed"):
+        machine.succeed("pkill -KILL -f 'speech worker'")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown after the worker was killed", 900)
+        machine.send_key("esc")
+        machine.sleep(1)
+        machine.send_key("1")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "1", saved_text()
+        clear_document()
 
     with subtest("Esc while the candidate list is shown"):
         c = count("1 candidate(s)")
