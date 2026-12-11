@@ -22,7 +22,10 @@
             };
           };
         };
-        settings.excludes = [ "docs/*" ];
+        settings.excludes = [
+          "docs/*"
+          "nix/_sources/*"
+        ];
       };
     };
 }

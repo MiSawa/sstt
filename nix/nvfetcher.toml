@@ -1,0 +1,16 @@
+[speech-cpp]
+src.github = "nyosegawa/speech.cpp"
+fetch.github = "nyosegawa/speech.cpp"
+git.fetchSubmodules = true
+
+[model-haas-ja]
+src.cmd = "git ls-remote https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF refs/heads/main | cut -f1"
+fetch.url = "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/$ver/Haas-616M-ja-v1.0-Q8_0.gguf"
+
+[model-qwen3-asr-0_6b]
+src.cmd = "git ls-remote https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF refs/heads/main | cut -f1"
+fetch.url = "https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF/resolve/$ver/Qwen3-ASR-0.6B-Q8_0.gguf"
+
+[jfk-wav]
+src.manual = "v1.7.4"
+fetch.url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/$ver/samples/jfk.wav"

@@ -81,6 +81,21 @@
               '';
             }
             {
+              name = "nvfetcher";
+              help = "update the pins in nix/_sources to the latest speech.cpp release and model commits (uses GITHUB_TOKEN when set)";
+              command = ''
+                args=(-c "$PRJ_ROOT/nix/nvfetcher.toml" -o "$PRJ_ROOT/nix/_sources/")
+                if [ -n "''${GITHUB_TOKEN:-}" ]; then
+                  keyfile=$(mktemp)
+                  trap 'command rm -f "$keyfile"' EXIT
+                  printf '[keys]\ngithub = "%s"\n' "$GITHUB_TOKEN" > "$keyfile"
+                  args+=(--keyfile "$keyfile")
+                fi
+                export NIX_PATH="nixpkgs=${pkgs.path}"
+                ${lib.getExe pkgs.nvfetcher} "''${args[@]}" "$@"
+              '';
+            }
+            {
               name = "vm-test";
               help = "run the GNOME VM test with this user's KVM, which the nix build sandbox cannot use (output in $PRJ_ROOT/.data/vm-out)";
               command = ''

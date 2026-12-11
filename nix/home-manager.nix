@@ -10,7 +10,8 @@
     let
       cfg = config.services.sstt;
       service = pkgs.callPackage ./lib/service.nix { };
-      models = pkgs.callPackage ./drv/models.nix { };
+      sources = pkgs.callPackage ./_sources/generated.nix { };
+      models = import ./drv/models.nix { inherit sources; };
       configFile = service.configFile {
         inherit (cfg) settings;
         inherit (cfg.packages) speech;
@@ -38,7 +39,9 @@
           };
           speech = lib.mkOption {
             type = lib.types.package;
-            default = pkgs.callPackage ./drv/speech-cpp.nix { };
+            default = pkgs.callPackage ./drv/speech-cpp.nix {
+              source = sources.speech-cpp;
+            };
             description = "speech.cpp, whose `speech worker` transcribes.";
           };
         };

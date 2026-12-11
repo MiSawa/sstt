@@ -4,10 +4,8 @@
     { pkgs, self', ... }:
     let
       pkgsOuter = pkgs;
-      jfk = pkgs.fetchurl {
-        url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.7.4/samples/jfk.wav";
-        hash = "sha256-Wd+5pKyzb+Kir/wUusvuKSD/Q1yxPMMUoIwT9munhg4=";
-      };
+      sources = pkgs.callPackage ../_sources/generated.nix { };
+      jfk = sources.jfk-wav.src;
       silence = pkgs.runCommand "silence.wav" { nativeBuildInputs = [ pkgs.sox ]; } ''
         sox -n -r 16000 -c 1 -b 16 $out trim 0 3
       '';

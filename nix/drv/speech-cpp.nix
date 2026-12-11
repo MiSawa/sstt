@@ -2,18 +2,12 @@
   lib,
   stdenv,
   cmake,
-  fetchFromGitHub,
+  source,
 }:
 stdenv.mkDerivation {
   pname = "speech-cpp";
-  version = "0.16.0";
-  src = fetchFromGitHub {
-    owner = "nyosegawa";
-    repo = "speech.cpp";
-    rev = "v0.16.0";
-    fetchSubmodules = true;
-    hash = "sha256-qwsn63ySW4DIUmOESRCTA7Z9p+AImkTMiIUWlPCOIHw=";
-  };
+  version = lib.removePrefix "v" source.version;
+  inherit (source) src;
   nativeBuildInputs = [ cmake ];
   cmakeFlags = [
     (lib.cmakeBool "GGML_NATIVE" false)

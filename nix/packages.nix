@@ -4,13 +4,16 @@
     { pkgs, ... }:
     let
       inherit (pkgs) lib;
-      models = pkgs.callPackage ./drv/models.nix { };
+      sources = pkgs.callPackage ./_sources/generated.nix { };
+      models = import ./drv/models.nix { inherit sources; };
     in
     {
       packages = rec {
         default = sstt-daemon;
         sstt-daemon = pkgs.callPackage ./drv/sstt-daemon.nix { };
-        speech-cpp = pkgs.callPackage ./drv/speech-cpp.nix { };
+        speech-cpp = pkgs.callPackage ./drv/speech-cpp.nix {
+          source = sources.speech-cpp;
+        };
         sstt-addon = pkgs.callPackage ./drv/sstt-addon.nix { };
       }
       // lib.mapAttrs' (name: lib.nameValuePair "model-${name}") (

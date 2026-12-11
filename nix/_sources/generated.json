@@ -1,0 +1,68 @@
+{
+    "jfk-wav": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "jfk-wav",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "name": null,
+            "sha256": "sha256-Wd+5pKyzb+Kir/wUusvuKSD/Q1yxPMMUoIwT9munhg4=",
+            "type": "url",
+            "url": "https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.7.4/samples/jfk.wav"
+        },
+        "version": "v1.7.4"
+    },
+    "model-haas-ja": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "model-haas-ja",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "name": null,
+            "sha256": "sha256-zV9gsvHEEUBLg/ykpl484wom2elRtqNGUp5l8idYr+s=",
+            "type": "url",
+            "url": "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/8cd7a68b89e6e602a8dbad980d0e048cdd998169/Haas-616M-ja-v1.0-Q8_0.gguf"
+        },
+        "version": "8cd7a68b89e6e602a8dbad980d0e048cdd998169"
+    },
+    "model-qwen3-asr-0_6b": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "model-qwen3-asr-0_6b",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "name": null,
+            "sha256": "sha256-QW4QwVtKPZACvTN9GPxFAjP99oUCtuENE3nSeJg4r9A=",
+            "type": "url",
+            "url": "https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF/resolve/e6744a19008a6296a361d58868077101e85d210b/Qwen3-ASR-0.6B-Q8_0.gguf"
+        },
+        "version": "e6744a19008a6296a361d58868077101e85d210b"
+    },
+    "speech-cpp": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "speech-cpp",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "deepClone": false,
+            "fetchSubmodules": true,
+            "leaveDotGit": false,
+            "name": null,
+            "owner": "nyosegawa",
+            "repo": "speech.cpp",
+            "rev": "v0.16.0",
+            "sha256": "sha256-qwsn63ySW4DIUmOESRCTA7Z9p+AImkTMiIUWlPCOIHw=",
+            "sparseCheckout": [],
+            "type": "github"
+        },
+        "version": "v0.16.0"
+    }
+}
