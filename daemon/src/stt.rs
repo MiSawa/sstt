@@ -70,19 +70,46 @@ impl HttpClient {
         })
     }
 
-    pub async fn transcribe(&self, wav: Vec<u8>, before: &str) -> Result<String> {
+    pub async fn transcribe(
+        &self,
+        wav: Vec<u8>,
+        before: &str,
+        glossary: &[String],
+    ) -> Result<String> {
+        let prompt = remote_prompt(glossary, before, self.config.prompt_max_bytes);
+        let sent = (!prompt.is_empty()).then_some(prompt.as_str());
+        let (status, body) = self.send(&wav, sent).await?;
+        if status.is_success() {
+            return parse_response(&body);
+        }
+        if !prompt.is_empty() && matches!(status.as_u16(), 400 | 422) {
+            log::warn!("the server refused the prompt with {status}; retrying without it");
+            let (status, body) = self.send(&wav, None).await?;
+            if status.is_success() {
+                return parse_response(&body);
+            }
+            bail!("transcription failed with {status}: {body}");
+        }
+        bail!("transcription failed with {status}: {body}");
+    }
+
+    async fn send(
+        &self,
+        wav: &[u8],
+        prompt: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, String)> {
         let mut form = Form::new()
             .text("model", self.config.model.clone())
             .text("language", self.config.language.clone())
             .text("response_format", "json")
             .part(
                 "file",
-                Part::bytes(wav)
+                Part::bytes(wav.to_vec())
                     .file_name("audio.wav")
                     .mime_str("audio/wav")?,
             );
-        if !before.is_empty() {
-            form = form.text("prompt", before.to_owned());
+        if let Some(prompt) = prompt {
+            form = form.text("prompt", prompt.to_owned());
         }
         let mut request = self
             .http
@@ -93,23 +120,39 @@ impl HttpClient {
         }
         let response = request.send().await.context("send transcription request")?;
         let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            bail!("transcription failed with {status}: {body}");
-        }
-        parse_response(&body)
+        Ok((status, response.text().await?))
     }
 }
 
+/// The `prompt` for a remote Whisper-style server: glossary written forms
+/// first, the tail of the text before the cursor last, trimmed from the head
+/// to at most `max_bytes` bytes (Whisper reads only the end of the prompt).
+pub fn remote_prompt(glossary: &[String], before: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut prompt = glossary.join(", ");
+    let before = before.trim();
+    if !prompt.is_empty() && !before.is_empty() {
+        prompt.push(' ');
+    }
+    prompt.push_str(before);
+    let mut start = prompt.len().saturating_sub(max_bytes);
+    while !prompt.is_char_boundary(start) {
+        start += 1;
+    }
+    prompt.split_off(start)
+}
+
 pub enum Transcriber {
-    Http(HttpClient),
+    Http(HttpClient, Glossary),
     Worker(Handle, Glossary),
 }
 
 impl Transcriber {
     pub fn new(config: Stt, glossary: Glossary) -> Result<Self> {
         Ok(match config {
-            Stt::Http(http) => Self::Http(HttpClient::new(http)?),
+            Stt::Http(http) => Self::Http(HttpClient::new(http)?, glossary),
             Stt::Worker(worker) => {
                 let idle = (worker.idle_timeout_secs > 0)
                     .then(|| Duration::from_secs(worker.idle_timeout_secs));
@@ -125,7 +168,12 @@ impl Transcriber {
 
     pub async fn transcribe(&self, job: Job, samples: Vec<f32>, before: &str) -> Result<String> {
         match self {
-            Self::Http(client) => client.transcribe(encode_wav(&samples)?, before).await,
+            Self::Http(client, glossary) => {
+                let terms = glossary.terms();
+                client
+                    .transcribe(encode_wav(&samples)?, before, &terms)
+                    .await
+            }
             Self::Worker(worker, glossary) => {
                 let hints = Hints {
                     before: before.to_owned(),
@@ -144,7 +192,7 @@ impl Transcriber {
 
     pub fn ready(&self) -> Option<watch::Receiver<bool>> {
         match self {
-            Self::Http(_) => None,
+            Self::Http(..) => None,
             Self::Worker(worker, _) => Some(worker.ready()),
         }
     }
@@ -196,5 +244,183 @@ mod tests {
     fn endpoint_ignores_a_trailing_slash() {
         assert_eq!(endpoint("http://h/v1/"), "http://h/v1/audio/transcriptions");
         assert_eq!(endpoint("http://h/v1"), "http://h/v1/audio/transcriptions");
+    }
+
+    fn terms(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_prompt_puts_the_glossary_before_the_text_and_joins_with_commas() {
+        assert_eq!(
+            remote_prompt(&terms(&["Haas", "AIモデル"]), "今日は晴れ", 600),
+            "Haas, AIモデル 今日は晴れ"
+        );
+        assert_eq!(remote_prompt(&terms(&["Haas"]), "", 600), "Haas");
+    }
+
+    #[test]
+    fn the_prompt_without_a_glossary_is_the_text() {
+        assert_eq!(remote_prompt(&[], "前の文", 600), "前の文");
+        assert_eq!(remote_prompt(&[], "", 600), "");
+    }
+
+    #[test]
+    fn the_prompt_is_cut_from_the_head_to_the_byte_limit() {
+        assert_eq!(
+            remote_prompt(&terms(&["Haas"]), "abcdefghij", 8),
+            "cdefghij"
+        );
+        assert_eq!(remote_prompt(&terms(&["Haas"]), "ab", 600), "Haas ab");
+    }
+
+    #[test]
+    fn the_cut_lands_on_a_char_boundary() {
+        // Three bytes a char: a limit of 7 cannot start mid-char.
+        let prompt = remote_prompt(&[], "あいうえお", 7);
+        assert_eq!(prompt, "えお");
+        assert!(prompt.len() <= 7);
+    }
+
+    #[test]
+    fn a_limit_of_zero_sends_no_prompt() {
+        assert_eq!(remote_prompt(&terms(&["Haas"]), "前の文", 0), "");
+    }
+
+    /// Serves canned answers; `answer` gets whether the form carried a `prompt`.
+    /// Returns the base URL and the `prompt` flag of each request seen.
+    async fn serve(
+        answer: fn(bool) -> (u16, &'static str),
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<bool>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body_at = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        data.extend_from_slice(&buf[..n]);
+                        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&data[..body_at]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    while data.len() < body_at + length {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        data.extend_from_slice(&buf[..n]);
+                    }
+                    let has_prompt =
+                        String::from_utf8_lossy(&data[body_at..]).contains("name=\"prompt\"");
+                    log.lock().unwrap().push(has_prompt);
+                    let (status, body) = answer(has_prompt);
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn client(base_url: String, prompt_max_bytes: usize) -> HttpClient {
+        HttpClient::new(Http {
+            base_url,
+            prompt_max_bytes,
+            ..Http::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_400_to_a_request_with_a_prompt_is_retried_once_without_it() {
+        let (url, seen) = serve(|has_prompt| {
+            if has_prompt {
+                (400, "{\"error\":\"unknown field prompt\"}")
+            } else {
+                (200, "{\"text\":\"こんにちは\"}")
+            }
+        })
+        .await;
+        let text = client(url, 600)
+            .transcribe(vec![0; 4], "前の文", &terms(&["Haas"]))
+            .await
+            .unwrap();
+        assert_eq!(text, "こんにちは");
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_422_is_retried_too() {
+        let (url, seen) = serve(|p| {
+            if p {
+                (422, "{}")
+            } else {
+                (200, "{\"text\":\"a\"}")
+            }
+        })
+        .await;
+        let text = client(url, 600)
+            .transcribe(vec![0; 4], "x", &[])
+            .await
+            .unwrap();
+        assert_eq!(text, "a");
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn auth_and_rate_limit_failures_are_not_retried() {
+        for status in [401, 403, 429, 500] {
+            let (url, seen) = match status {
+                401 => serve(|_| (401, "no")).await,
+                403 => serve(|_| (403, "no")).await,
+                429 => serve(|_| (429, "no")).await,
+                _ => serve(|_| (500, "no")).await,
+            };
+            let error = client(url, 600)
+                .transcribe(vec![0; 4], "x", &[])
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(&status.to_string()));
+            assert_eq!(seen.lock().unwrap().len(), 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_400_without_a_prompt_is_not_retried() {
+        let (url, seen) = serve(|_| (400, "bad")).await;
+        assert!(
+            client(url, 0)
+                .transcribe(vec![0; 4], "x", &terms(&["Haas"]))
+                .await
+                .is_err()
+        );
+        assert_eq!(*seen.lock().unwrap(), [false]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_retry_is_reported() {
+        let (url, seen) = serve(|_| (400, "bad")).await;
+        let error = client(url, 600)
+            .transcribe(vec![0; 4], "x", &[])
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("400"));
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
     }
 }
