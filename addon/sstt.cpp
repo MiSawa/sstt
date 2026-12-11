@@ -12,6 +12,7 @@
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysymgen.h>
 #include <fcitx-utils/log.h>
+#include <fcitx-utils/rect.h>
 #include <fcitx-utils/trackableobject.h>
 #include <fcitx-utils/utf8.h>
 #include <fcitx/addonfactory.h>
@@ -261,8 +262,16 @@ public:
     }
     handlers_.emplace_back(instance_->watchEvent(
         EventType::InputContextFocusIn,
-        fcitx::EventWatcherPhase::PreInputMethod,
-        [this](fcitx::Event &) { surroundingUpdated_ = {}; }));
+        fcitx::EventWatcherPhase::PreInputMethod, [this](fcitx::Event &event) {
+          onFocusIn(
+              static_cast<fcitx::InputContextEvent &>(event).inputContext());
+        }));
+    handlers_.emplace_back(instance_->watchEvent(
+        EventType::InputContextCursorRectChanged,
+        fcitx::EventWatcherPhase::PreInputMethod, [this](fcitx::Event &event) {
+          onCaret(
+              static_cast<fcitx::InputContextEvent &>(event).inputContext());
+        }));
     handlers_.emplace_back(instance_->watchEvent(
         EventType::InputContextSurroundingTextUpdated,
         fcitx::EventWatcherPhase::PreInputMethod, [this](fcitx::Event &event) {
@@ -392,8 +401,8 @@ public:
       }
     }
     ic->commitString(text);
-    surroundingUpdated_ = {};
-    reportedStale_ = reportedBy_.get() == ic;
+    distrust(ic, "the field has not reported its surrounding text since the "
+                 "last commit");
     return true;
   }
 
@@ -437,6 +446,9 @@ private:
     auto *ic = event.inputContext();
     const auto key = event.rawKey();
     const bool press = !event.isRelease();
+    if (press) {
+      resetByPointer_ = false;
+    }
 
     const bool rewriteKey = press && key.checkKeyList(*config_.rewriteHotkey);
     const bool hotkey =
@@ -545,6 +557,9 @@ private:
   }
 
   void onReset(fcitx::InputContext *ic) {
+    if (ic->hasFocus()) {
+      resetByPointer_ = true;
+    }
     auto *choosing = std::get_if<Choosing>(&state_);
     if (choosing && choosing->ic.get() == ic) {
       cancel();
@@ -570,6 +585,34 @@ private:
     reportedBy_ = ic->watch();
     reportedStale_ = false;
     surroundingUpdated_ = ic->watch();
+    caretReported_ = caretReported_ || !echo;
+  }
+
+  void onFocusIn(fcitx::InputContext *ic) {
+    surroundingUpdated_ = {};
+    distrusted_ = "the field has not reported its surrounding text since focus";
+    caret_ = ic->cursorRect();
+    caretReported_ = true;
+    resetByPointer_ = false;
+  }
+
+  void onCaret(fcitx::InputContext *ic) {
+    const auto &rect = ic->cursorRect();
+    if (!ic->hasFocus() || rect == fcitx::Rect() || rect == caret_) {
+      return;
+    }
+    caret_ = rect;
+    if (std::exchange(caretReported_, false) && !resetByPointer_) {
+      return;
+    }
+    distrust(ic, "the caret moved without a surrounding text report (a mouse "
+                 "selection, Ctrl+A, a click or a scroll)");
+  }
+
+  void distrust(fcitx::InputContext *ic, const char *why) {
+    surroundingUpdated_ = {};
+    reportedStale_ = reportedBy_.get() == ic;
+    distrusted_ = why;
   }
 
   static bool eligible(fcitx::InputContext *ic) {
@@ -589,14 +632,21 @@ private:
 
   std::optional<Selection> selectionOf(fcitx::InputContext *ic) const {
     const auto &surrounding = ic->surroundingText();
-    if (surroundingUpdated_.get() != ic || !surrounding.isValid() ||
-        surrounding.cursor() == surrounding.anchor()) {
+    const char *missing = nullptr;
+    if (surroundingUpdated_.get() != ic) {
+      missing = distrusted_;
+    } else if (!surrounding.isValid()) {
+      missing = "the surrounding text is not valid";
+    } else if (surrounding.cursor() == surrounding.anchor()) {
+      missing = "the cursor equals the anchor";
+    } else if (surrounding.selectedText().empty()) {
+      missing = "the selected text is empty";
+    }
+    if (missing) {
+      SSTT_DEBUG() << "no selection: " << missing;
       return std::nullopt;
     }
     auto text = surrounding.selectedText();
-    if (text.empty()) {
-      return std::nullopt;
-    }
     const auto low = std::min(surrounding.cursor(), surrounding.anchor());
     const auto high = std::max(surrounding.cursor(), surrounding.anchor());
     return Selection{std::move(text),
@@ -884,6 +934,11 @@ private:
   std::optional<Reported> reported_;
   fcitx::TrackableObjectReference<fcitx::InputContext> reportedBy_;
   bool reportedStale_ = false;
+  const char *distrusted_ =
+      "the field has not reported its surrounding text since focus";
+  fcitx::Rect caret_;
+  bool caretReported_ = false;
+  bool resetByPointer_ = false;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, noticeMatch_, transcribingMatch_, instructionMatch_,
       startSlot_, stopSlot_;
