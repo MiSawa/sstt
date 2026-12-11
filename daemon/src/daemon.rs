@@ -58,6 +58,7 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
     let mut transcribing_id = None;
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+    let mut ready = transcriber.ready();
     loop {
         let event = tokio::select! {
             event = inbox.recv() => match event {
@@ -66,7 +67,24 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
             },
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
+            changed = async {
+                match ready.as_mut() {
+                    Some(ready) => ready.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    ready = None;
+                } else if let Some((id, owner)) = session(&state) {
+                    emit(&connection, &owner, id, Signal::Loading(!is_ready(&ready))).await;
+                }
+                continue;
+            }
         };
+        let starting = matches!(event, Event::Start { .. });
+        if starting {
+            transcriber.want();
+        }
         let (next, actions) = step(state.clone(), event);
         let id = match &next {
             State::Idle => 0,
@@ -75,7 +93,13 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
         if next != state {
             eprintln!("sstt-daemon: {state:?} -> {next:?}");
         }
+        let stopped_recording =
+            matches!(state, State::Recording { .. }) && matches!(next, State::Transcribing { .. });
         state = next;
+        let mut late = vec![];
+        if (starting || stopped_recording) && !is_ready(&ready) {
+            late.extend(session(&state));
+        }
         for action in actions {
             match action {
                 Action::OpenCapture => match Recorder::open(&source) {
@@ -111,6 +135,9 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
                 Action::Emit { to, id, signal } => emit(&connection, &to, id, signal).await,
             }
         }
+        for (id, owner) in late {
+            emit(&connection, &owner, id, Signal::Loading(true)).await;
+        }
     }
     drop(transcription);
     transcriber.shutdown().await;
@@ -132,11 +159,29 @@ async fn transcribe(
     Ok(if text.is_empty() { vec![] } else { vec![text] })
 }
 
+fn session(state: &State) -> Option<(u64, String)> {
+    match state {
+        State::Idle => None,
+        State::Recording { id, owner } | State::Transcribing { id, owner } => {
+            Some((*id, owner.clone()))
+        }
+    }
+}
+
+fn is_ready(ready: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    ready.as_ref().is_none_or(|r| *r.borrow())
+}
+
 async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
     let result = match signal {
         Signal::Transcribing => {
             connection
                 .emit_signal(Some(to), PATH, NAME, "Transcribing", &(id,))
+                .await
+        }
+        Signal::Loading(loading) => {
+            connection
+                .emit_signal(Some(to), PATH, NAME, "Loading", &(id, loading))
                 .await
         }
         Signal::Candidates(candidates) => {

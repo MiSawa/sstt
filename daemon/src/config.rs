@@ -32,6 +32,22 @@ pub struct Worker {
     pub model: PathBuf,
     #[serde(default)]
     pub options: Map<String, Value>,
+    #[serde(default)]
+    pub load: Load,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Load {
+    #[default]
+    Startup,
+    FirstUse,
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    600
 }
 
 fn default_command() -> String {
@@ -110,6 +126,24 @@ mod tests {
         assert_eq!(worker.model, PathBuf::from("/m/haas.gguf"));
         assert_eq!(worker.options["language"], "ja");
         assert_eq!(worker.options["keywords"], "Haas=ハース");
+        assert_eq!(worker.load, Load::Startup);
+        assert_eq!(worker.idle_timeout_secs, 600);
+    }
+
+    #[test]
+    fn the_load_time_and_idle_timeout_are_settings() {
+        let config = parse(
+            "[stt]\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"first_use\"\nidle_timeout_secs = 0\n",
+        )
+        .unwrap();
+        let Stt::Worker(worker) = config.stt else {
+            panic!("{:?}", config.stt)
+        };
+        assert_eq!(worker.load, Load::FirstUse);
+        assert_eq!(worker.idle_timeout_secs, 0);
+        assert!(
+            parse("[stt]\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"never\"\n").is_err()
+        );
     }
 
     #[test]

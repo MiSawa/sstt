@@ -35,6 +35,12 @@ pub enum State {
     },
 }
 
+impl State {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::Busy { .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Timer {
     Cancel,
@@ -434,6 +440,21 @@ mod tests {
             protocol,
             model: model(),
         }
+    }
+
+    #[test]
+    fn only_a_loaded_worker_is_ready() {
+        assert!(ready().is_ready());
+        assert!(busy(1, false, None).is_ready());
+        assert!(!State::Stopped.is_ready());
+        assert!(!starting(None).is_ready());
+        assert!(
+            !State::Backoff {
+                failures: 1,
+                pending: None
+            }
+            .is_ready()
+        );
     }
 
     #[test]

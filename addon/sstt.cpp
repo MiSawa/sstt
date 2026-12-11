@@ -136,6 +136,15 @@ public:
           onCandidates(session, std::move(candidates));
           return true;
         });
+    loadingMatch_ =
+        bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Loading"),
+                       [this](fcitx::dbus::Message &msg) {
+                         uint64_t session = 0;
+                         bool loading = false;
+                         msg >> session >> loading;
+                         onLoading(session, loading);
+                         return true;
+                       });
     failedMatch_ =
         bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Failed"),
                        [this](fcitx::dbus::Message &msg) {
@@ -337,6 +346,19 @@ private:
                       std::move(candidates)};
   }
 
+  void onLoading(uint64_t session, bool loading) {
+    auto *current = active();
+    if (!current || current->id != session || !current->ic.get()) {
+      return;
+    }
+    auto *ic = current->ic.get();
+    if (std::holds_alternative<Recording>(state_)) {
+      showAux(ic, loading ? "録音中…（モデルを読み込み中）" : "録音中…");
+    } else if (std::holds_alternative<Transcribing>(state_)) {
+      showAux(ic, loading ? "モデルを読み込み中…" : "文字起こし中…");
+    }
+  }
+
   void onFailed(uint64_t session, const std::string &message) {
     auto *current = active();
     if (!current || current->id != session ||
@@ -387,8 +409,8 @@ private:
   uint64_t nextSession_ = 1;
   bool hotkeyDown_ = false;
   fcitx::TrackableObjectReference<fcitx::InputContext> surroundingUpdated_;
-  std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, failedMatch_, startSlot_,
-      stopSlot_;
+  std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
+      failedMatch_, startSlot_, stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;

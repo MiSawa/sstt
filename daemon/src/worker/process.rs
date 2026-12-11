@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, Command},
-    sync::{mpsc, oneshot},
+    process::{Child, Command},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 
@@ -52,14 +52,20 @@ enum Order {
 
 pub struct Handle {
     commands: mpsc::UnboundedSender<Order>,
+    ready: watch::Receiver<bool>,
 }
 
 impl Handle {
     pub fn start(config: config::Worker, policy: Policy) -> Result<Self> {
         check_model_file(&config.model)?;
         let (commands, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(Supervisor::new(config, policy).run(inbox));
-        Ok(Self { commands })
+        let (ready_tx, ready) = watch::channel(false);
+        tokio::spawn(Supervisor::new(config, policy, ready_tx).run(inbox));
+        Ok(Self { commands, ready })
+    }
+
+    pub fn ready(&self) -> watch::Receiver<bool> {
+        self.ready.clone()
     }
 
     pub fn want(&self) {
@@ -95,7 +101,7 @@ impl Handle {
 
 struct Process {
     child: Child,
-    stdin: Option<ChildStdin>,
+    writer: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl Process {
@@ -105,7 +111,7 @@ impl Process {
     }
 
     async fn stop(mut self) {
-        drop(self.stdin.take());
+        drop(self.writer.take());
         if tokio::time::timeout(STOP_GRACE, self.child.wait())
             .await
             .is_err()
@@ -134,6 +140,7 @@ struct Entry {
 struct Supervisor {
     config: config::Worker,
     policy: Policy,
+    ready: watch::Sender<bool>,
     state: State,
     process: Option<Process>,
     generation: u64,
@@ -153,11 +160,12 @@ fn job_of(id: &str) -> Option<Job> {
 }
 
 impl Supervisor {
-    fn new(config: config::Worker, policy: Policy) -> Self {
+    fn new(config: config::Worker, policy: Policy, ready: watch::Sender<bool>) -> Self {
         let (from_process, process_events) = mpsc::unbounded_channel();
         Self {
             config,
             policy,
+            ready,
             state: State::Stopped,
             process: None,
             generation: 0,
@@ -227,14 +235,21 @@ impl Supervisor {
             }
             let stopping = event == Event::Shutdown;
             let state = std::mem::replace(&mut self.state, State::Stopped);
+            let before = name(&state);
             let (next, actions) = lifecycle::step(state, event, &self.policy);
-            if next != self.state {
+            if name(&next) != before {
                 eprintln!("sstt-daemon: worker {}", name(&next));
             }
             self.state = next;
             for action in actions {
                 self.perform(action).await;
             }
+            let ready = self.state.is_ready();
+            self.ready.send_if_modified(|current| {
+                let changed = *current != ready;
+                *current = ready;
+                changed
+            });
             if stopping {
                 if let Some(ack) = shutdown_ack {
                     let _ = ack.send(());
@@ -263,14 +278,14 @@ impl Supervisor {
                 self.generation += 1;
             }
             Action::Send(job) => {
-                if let Err(e) = self.send(job).await {
+                if let Err(e) = self.send(job) {
                     eprintln!("sstt-daemon: writing to the worker failed: {e:#}");
                     self.queue.push_back(Event::Exited);
                 }
             }
             Action::SendCancel(job) => {
                 let line = protocol::cancel_line(&request_id(job));
-                if let Err(e) = self.write(&[line]).await {
+                if let Err(e) = self.write(vec![line]) {
                     eprintln!("sstt-daemon: writing to the worker failed: {e:#}");
                     self.queue.push_back(Event::Exited);
                 }
@@ -289,7 +304,7 @@ impl Supervisor {
         }
     }
 
-    async fn send(&mut self, job: Job) -> Result<()> {
+    fn send(&mut self, job: Job) -> Result<()> {
         let samples = self
             .jobs
             .get_mut(&job)
@@ -300,19 +315,20 @@ impl Supervisor {
         };
         let options = protocol::accepted_options(&self.config.options, model);
         let lines = protocol::transcribe_lines(&request_id(job), &samples, &options.accepted);
-        self.write(&lines).await
+        self.write(lines)
     }
 
-    async fn write(&mut self, lines: &[String]) -> Result<()> {
-        let stdin = self
+    fn write(&mut self, lines: Vec<String>) -> Result<()> {
+        let writer = self
             .process
-            .as_mut()
-            .and_then(|p| p.stdin.as_mut())
+            .as_ref()
+            .and_then(|p| p.writer.as_ref())
             .ok_or_else(|| anyhow!("no worker is running"))?;
         for line in lines {
-            stdin.write_all(line.as_bytes()).await?;
+            writer
+                .send(line)
+                .map_err(|_| anyhow!("the worker's stdin is closed"))?;
         }
-        stdin.flush().await?;
         Ok(())
     }
 
@@ -341,13 +357,23 @@ impl Supervisor {
         let mut child = command
             .spawn()
             .with_context(|| format!("start {} worker", self.config.command))?;
-        let stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 eprintln!("sstt-daemon: worker: {line}");
+            }
+        });
+        let (writer, mut outgoing) = mpsc::unbounded_channel::<String>();
+        let failures = self.from_process.clone();
+        tokio::spawn(async move {
+            while let Some(line) = outgoing.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    let _ = failures.send((generation, Event::Exited));
+                    return;
+                }
             }
         });
         let events = self.from_process.clone();
@@ -375,7 +401,7 @@ impl Supervisor {
         });
         Ok(Process {
             child,
-            stdin: Some(stdin),
+            writer: Some(writer),
         })
     }
 }

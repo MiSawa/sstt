@@ -1,10 +1,13 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use crate::{
     audio::encode_wav,
-    config::{Http, Stt},
+    config::{Http, Load, Stt},
     worker::{Handle, Job, Policy},
 };
 
@@ -104,8 +107,13 @@ impl Transcriber {
         Ok(match config {
             Stt::Http(http) => Self::Http(HttpClient::new(http)?),
             Stt::Worker(worker) => {
-                let handle = Handle::start(worker, Policy { idle: None })?;
-                handle.want();
+                let idle = (worker.idle_timeout_secs > 0)
+                    .then(|| Duration::from_secs(worker.idle_timeout_secs));
+                let load = worker.load;
+                let handle = Handle::start(worker, Policy { idle })?;
+                if load == Load::Startup {
+                    handle.want();
+                }
                 Self::Worker(handle)
             }
         })
@@ -115,6 +123,19 @@ impl Transcriber {
         match self {
             Self::Http(client) => client.transcribe(encode_wav(&samples)?).await,
             Self::Worker(worker) => Ok(join_lines(&worker.transcribe(job, samples).await?)),
+        }
+    }
+
+    pub fn want(&self) {
+        if let Self::Worker(worker) = self {
+            worker.want();
+        }
+    }
+
+    pub fn ready(&self) -> Option<watch::Receiver<bool>> {
+        match self {
+            Self::Http(_) => None,
+            Self::Worker(worker) => Some(worker.ready()),
         }
     }
 
