@@ -116,9 +116,60 @@ fn default_total_seconds() -> f64 {
 }
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmOverrides {
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key_file: Option<PathBuf>,
+    pub extra_body: Option<toml::Table>,
+    pub system_prompt: Option<String>,
+    pub glossary_file: Option<PathBuf>,
+    pub connect_seconds: Option<f64>,
+    pub first_token_seconds: Option<f64>,
+    pub total_seconds: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Llm {
     pub candidates: Option<LlmGroup>,
+    pub rewrite: Option<LlmOverrides>,
+}
+
+impl Llm {
+    /// Every key `[llm.rewrite]` leaves out takes the `[llm.candidates]` value, and the group is absent unless a base URL and a model result.
+    pub fn rewrite_group(&self) -> Option<LlmGroup> {
+        let own = self.rewrite.clone().unwrap_or_default();
+        let base = self.candidates.as_ref();
+        Some(LlmGroup {
+            base_url: own.base_url.or_else(|| base.map(|g| g.base_url.clone()))?,
+            model: own.model.or_else(|| base.map(|g| g.model.clone()))?,
+            api_key_file: own
+                .api_key_file
+                .or_else(|| base.and_then(|g| g.api_key_file.clone())),
+            extra_body: own
+                .extra_body
+                .or_else(|| base.and_then(|g| g.extra_body.clone())),
+            system_prompt: own
+                .system_prompt
+                .or_else(|| base.and_then(|g| g.system_prompt.clone())),
+            glossary_file: own
+                .glossary_file
+                .or_else(|| base.and_then(|g| g.glossary_file.clone())),
+            connect_seconds: own
+                .connect_seconds
+                .or_else(|| base.map(|g| g.connect_seconds))
+                .unwrap_or_else(default_connect_seconds),
+            first_token_seconds: own
+                .first_token_seconds
+                .or_else(|| base.map(|g| g.first_token_seconds))
+                .unwrap_or_else(default_first_token_seconds),
+            total_seconds: own
+                .total_seconds
+                .or_else(|| base.map(|g| g.total_seconds))
+                .unwrap_or_else(default_total_seconds),
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
@@ -267,6 +318,56 @@ mod tests {
                 .glossary_file(),
             Some("/g/new".into())
         );
+    }
+
+    const CANDIDATES: &str = "[llm.candidates]\nbase_url = \"http://h/v1\"\nmodel = \"m\"\napi_key_file = \"/k\"\nsystem_prompt = \"fix\"\ntotal_seconds = 9\n\n[llm.candidates.extra_body]\ntemperature = 0.2\n";
+
+    #[test]
+    fn without_a_rewrite_table_the_rewrite_group_is_the_candidates_group() {
+        let llm = parse(CANDIDATES).unwrap().llm;
+        assert_eq!(llm.rewrite_group(), llm.candidates);
+        assert_eq!(parse("").unwrap().llm.rewrite_group(), None);
+    }
+
+    #[test]
+    fn a_rewrite_key_wins_and_every_other_key_falls_back_to_candidates() {
+        let config = parse(&format!(
+            "{CANDIDATES}\n[llm.rewrite]\nmodel = \"big\"\nsystem_prompt = \"rewrite\"\nconnect_seconds = 1\n"
+        ))
+        .unwrap();
+        let group = config.llm.rewrite_group().unwrap();
+        let base = config.llm.candidates.unwrap();
+        assert_eq!(group.model, "big");
+        assert_eq!(group.system_prompt.as_deref(), Some("rewrite"));
+        assert_eq!(group.connect_seconds, 1.0);
+        assert_eq!(group.base_url, base.base_url);
+        assert_eq!(group.api_key_file, base.api_key_file);
+        assert_eq!(group.extra_body, base.extra_body);
+        assert_eq!(group.total_seconds, 9.0);
+        assert_eq!(group.first_token_seconds, base.first_token_seconds);
+    }
+
+    #[test]
+    fn a_rewrite_table_can_stand_alone_and_needs_a_base_url_and_a_model() {
+        let group = parse("[llm.rewrite]\nbase_url = \"http://r/v1\"\nmodel = \"r\"\n")
+            .unwrap()
+            .llm
+            .rewrite_group()
+            .unwrap();
+        assert_eq!(group.base_url, "http://r/v1");
+        assert_eq!(group.total_seconds, 20.0);
+        assert_eq!(
+            parse("[llm.rewrite]\nmodel = \"r\"\n")
+                .unwrap()
+                .llm
+                .rewrite_group(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_rewrite_key_is_an_error() {
+        assert!(parse("[llm.rewrite]\nmodle = \"r\"\n").is_err());
     }
 
     #[test]
