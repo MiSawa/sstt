@@ -345,10 +345,10 @@ public:
     logConfig();
   }
 
-  void choose(size_t index) {
+  bool choose(size_t index) {
     auto *choosing = std::get_if<Choosing>(&state_);
     if (!choosing || index >= choosing->candidates.size()) {
-      return;
+      return false;
     }
     auto *ic = choosing->ic.get();
     const auto id = choosing->id;
@@ -357,7 +357,7 @@ public:
     call("Cancel", id).send();
     finish(ic);
     if (!ic || !ic->hasFocus()) {
-      return;
+      return false;
     }
     if (const auto *rewrite = std::get_if<Rewrite>(&kind)) {
       const auto now = selectionOf(ic);
@@ -365,10 +365,13 @@ public:
         SSTT_LOG() << "session " << id
                    << ": the selection changed; nothing committed";
         showAux(ic, "選択が変わったため、書き換えませんでした", true);
-        return;
+        return false;
       }
     }
     ic->commitString(text);
+    surroundingUpdated_ = {};
+    reportedStale_ = reportedBy_.get() == ic;
+    return true;
   }
 
 private:
@@ -422,6 +425,15 @@ private:
     }
 
     auto *session = active();
+    if (fresh && session && session->ic.get() == ic &&
+        std::holds_alternative<Choosing>(state_)) {
+      event.filterAndAccept();
+      held_ = holdOf(key);
+      if (!choose(std::get<Choosing>(state_).index)) {
+        return;
+      }
+      session = nullptr;
+    }
     if (!session) {
       if (repeat) {
         event.filterAndAccept();
@@ -515,11 +527,12 @@ private:
     Reported now{surrounding.text(), surrounding.cursor(),
                  surrounding.anchor()};
     const bool echo = reported_ == now;
-    if (echo && reportedBy_.get() != ic) {
+    if (echo && (reportedBy_.get() != ic || reportedStale_)) {
       return;
     }
     reported_ = std::move(now);
     reportedBy_ = ic->watch();
+    reportedStale_ = false;
     surroundingUpdated_ = ic->watch();
   }
 
@@ -818,6 +831,7 @@ private:
   fcitx::TrackableObjectReference<fcitx::InputContext> surroundingUpdated_;
   std::optional<Reported> reported_;
   fcitx::TrackableObjectReference<fcitx::InputContext> reportedBy_;
+  bool reportedStale_ = false;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, transcribingMatch_, instructionMatch_, startSlot_,
       stopSlot_;

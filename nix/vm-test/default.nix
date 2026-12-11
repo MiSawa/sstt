@@ -9,6 +9,9 @@
       silence = pkgs.runCommand "silence.wav" { nativeBuildInputs = [ pkgs.sox ]; } ''
         sox -n -r 16000 -c 1 -b 16 $out trim 0 3
       '';
+      jfkHead = pkgs.runCommand "jfk-head.wav" { nativeBuildInputs = [ pkgs.sox ]; } ''
+        sox ${jfk} $out trim 0 4
+      '';
       sstt = pkgs.callPackage ../lib/service.nix { };
       configFile = sstt.configFile {
         speech = self'.packages.speech-cpp;
@@ -109,6 +112,7 @@
 
         testScript = ''
           jfk = "${jfk}"
+          jfk_head = "${jfkHead}"
           silence = "${silence}"
           ${builtins.readFile ./test.py}
         '';

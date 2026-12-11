@@ -340,6 +340,9 @@ try:
         wait_log("the daemon ended the recording", d, "daemon ended the recording", 60)
         wait_log("aux: 文字起こし中…", t, "transcribing")
         wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.sleep(4)
+        assert count("aux: 録音中…") == n + 1, "the held key started another recording"
+        assert count("1 candidate(s)") == c + 1
         key_event("f8", False)
         machine.sleep(1)
         machine.screenshot("daemon-limit")
@@ -348,7 +351,7 @@ try:
         machine.send_key("1")
         machine.sleep(1)
         save()
-        assert "fellow Americans" in saved_text(), saved_text()
+        assert saved_text().count("fellow Americans") == 1, saved_text()
 
     with subtest("toggle: tap F8 to start, tap F8 again to stop, confirm the candidate"):
         clear_document()
@@ -694,6 +697,109 @@ try:
         text = saved_text()
         machine.log(f"file content: {text!r}")
         assert text.startswith("ZQLONG 0123456789 ") and text.rstrip().endswith("\nZQTAIL"), text
+
+    with subtest("F8 on a shown candidate commits it and starts the next recording"):
+        clear_document()
+        set_llm("error")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "first candidate shown", 900)
+        machine.sleep(1)
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        hold_f8(1500)
+        wait_log("aux: 録音中…", n, "the chained recording started")
+        wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
+        machine.sleep(1)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.count("fellow Americans") == 2 and "country" in text, text
+        assert text.rfind("fellow Americans") > text.index("country"), text
+
+    with subtest("F8 on a candidate while the refinement is stalled chains and drops the stalled one"):
+        clear_document()
+        set_llm("stall")
+        added = count("candidate added")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "first candidate shown", 900)
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
+        set_llm("error")
+        n = count("aux: 録音中…")
+        hold_f8(1500)
+        wait_log("aux: 録音中…", n, "the chained recording started")
+        wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
+        machine.sleep(2)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.count("fellow Americans") == 2 and "REFINED" not in text, text
+        assert count("candidate added") == added
+
+    with subtest("a late refinement of the old session is not added after chaining"):
+        clear_document()
+        set_llm("delay")
+        added = count("candidate added")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "first candidate shown", 900)
+        set_llm("error")
+        n = count("aux: 録音中…")
+        hold_f8(1500)
+        wait_log("aux: 録音中…", n, "the chained recording started")
+        wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
+        machine.sleep(7)
+        assert count("candidate added") == added
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        assert text.count("fellow Americans") == 2 and "REFINED" not in text, text
+
+    with subtest("F8 on a candidate over a selection replaces it and starts a dictation, not a rewrite"):
+        clear_document()
+        set_llm("error")
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        set_rewrite_on_selection(False)
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown over the selection", 900)
+        set_rewrite_on_selection(True)
+        rewrites = recordings_started("Rewrite")
+        dictations = recordings_started("Dictate")
+        n = count("aux: 録音中…")
+        hold_f8(1500)
+        wait_log("aux: 録音中…", n, "the chained recording started")
+        wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
+        assert recordings_started("Rewrite") == rewrites, "the stale selection started a rewrite"
+        assert recordings_started("Dictate") == dictations + 1
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "Quartz" not in text and "zebra" not in text, text
+        assert text.count("fellow Americans") == 2, text
+
+    with subtest("the rewrite hotkey on a shown candidate commits it, then refuses without a selection"):
+        clear_document()
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        shown = count("aux: 書き換えるには")
+        started = count("-> Recording")
+        hold_f8(1500, "f9")
+        wait_log("aux: 書き換えるには", shown, "rewrite refused without a selection")
+        assert count("-> Recording") == started
+        machine.sleep(1)
+        save()
+        assert saved_text().count("fellow Americans") == 1, saved_text()
 
     with subtest("a selection in another app is not taken as this app's selection"):
         clear_document()
