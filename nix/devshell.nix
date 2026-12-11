@@ -75,9 +75,9 @@
             {
               category = "addon";
               name = "fcitx5-restore";
-              help = "replace the running fcitx5 with the fcitx5 on PATH, in the background";
+              help = "replace the running fcitx5 with the fcitx5 on PATH, in the background and without its log";
               command = ''
-                exec fcitx5 -r -d
+                exec fcitx5 -r -d >/dev/null 2>&1 </dev/null
               '';
             }
             {
