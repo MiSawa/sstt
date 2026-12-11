@@ -534,6 +534,7 @@ private:
     if (window) {
       auto list = std::make_unique<fcitx::CommonCandidateList>();
       list->setPageSize(static_cast<int>(std::max<size_t>(count, 5)));
+      list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
       for (size_t i = 0; i < count; ++i) {
         list->append<Candidate>(this, i, choosing.candidates[i]);
       }
