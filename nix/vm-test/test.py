@@ -801,7 +801,7 @@ try:
         hold_f8(1500, "f9")
         wait_log("aux: 書き換えるには", shown, "rewrite refused without a selection")
         assert count("-> Recording") == started
-        machine.sleep(1)
+        machine.sleep(2)
         save()
         assert saved_text().count("fellow Americans") == 1, saved_text()
 
