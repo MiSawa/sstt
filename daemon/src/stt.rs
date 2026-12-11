@@ -1,8 +1,15 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
+use tokio::sync::watch;
 
-use crate::config::Stt;
+use crate::{
+    audio::encode_wav,
+    config::{Http, Load, Stt},
+    worker::{Handle, Job, Policy},
+};
 
 #[derive(Deserialize)]
 struct Response {
@@ -38,14 +45,14 @@ pub fn endpoint(base_url: &str) -> String {
     format!("{}/audio/transcriptions", base_url.trim_end_matches('/'))
 }
 
-pub struct Client {
+pub struct HttpClient {
     http: reqwest::Client,
-    config: Stt,
+    config: Http,
     api_key: Option<String>,
 }
 
-impl Client {
-    pub fn new(config: Stt) -> Result<Self> {
+impl HttpClient {
+    pub fn new(config: Http) -> Result<Self> {
         let api_key = config
             .api_key_file
             .as_ref()
@@ -87,6 +94,61 @@ impl Client {
             bail!("transcription failed with {status}: {body}");
         }
         parse_response(&body)
+    }
+}
+
+pub enum Transcriber {
+    Http(HttpClient),
+    Worker(Handle),
+}
+
+impl Transcriber {
+    pub fn new(config: Stt) -> Result<Self> {
+        Ok(match config {
+            Stt::Http(http) => Self::Http(HttpClient::new(http)?),
+            Stt::Worker(worker) => {
+                let idle = (worker.idle_timeout_secs > 0)
+                    .then(|| Duration::from_secs(worker.idle_timeout_secs));
+                let load = worker.load;
+                let handle = Handle::start(worker, Policy { idle })?;
+                if load == Load::Startup {
+                    handle.want();
+                }
+                Self::Worker(handle)
+            }
+        })
+    }
+
+    pub async fn transcribe(&self, job: Job, samples: Vec<f32>) -> Result<String> {
+        match self {
+            Self::Http(client) => client.transcribe(encode_wav(&samples)?).await,
+            Self::Worker(worker) => Ok(join_lines(&worker.transcribe(job, samples).await?)),
+        }
+    }
+
+    pub fn want(&self) {
+        if let Self::Worker(worker) = self {
+            worker.want();
+        }
+    }
+
+    pub fn ready(&self) -> Option<watch::Receiver<bool>> {
+        match self {
+            Self::Http(_) => None,
+            Self::Worker(worker) => Some(worker.ready()),
+        }
+    }
+
+    pub fn abort(&self, job: Job) {
+        if let Self::Worker(worker) = self {
+            worker.abort(job);
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Self::Worker(worker) = self {
+            worker.shutdown().await;
+        }
     }
 }
 

@@ -67,6 +67,7 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
     Transcribing,
+    Loading(bool),
     Candidates(Vec<String>),
     Failed(String),
 }

@@ -12,13 +12,14 @@
         sox -n -r 16000 -c 1 -b 16 $out trim 0 3
       '';
       model = pkgs.fetchurl {
-        url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin";
-        hash = "sha256-vgfgSOHlma1GNByNKhNWRQl6U4IhZ4t6zdGxkZxuGyE=";
+        url = "https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF/resolve/e6744a19008a6296a361d58868077101e85d210b/Qwen3-ASR-0.6B-Q8_0.gguf";
+        sha256 = "416e10c15b4a3d9002bd337d18fc450233fdf68502b6e10d1379d2789838afd0";
       };
       config = pkgs.writeText "sstt-config.toml" ''
         [stt]
-        base_url = "http://127.0.0.1:8080/v1"
-        language = "en"
+        type = "worker"
+        command = "${self'.packages.speech-cpp}/bin/speech"
+        model = "${model}"
 
         [recording]
         max_seconds = 10
@@ -89,14 +90,6 @@
               pkgs.gnome-text-editor
               pkgs.gnomeExtensions.kimpanel
             ];
-
-            systemd.services.whisper-server = {
-              wantedBy = [ "multi-user.target" ];
-              serviceConfig.ExecStart = ''
-                ${pkgs.whisper-cpp}/bin/whisper-server -m ${model} --host 127.0.0.1 --port 8080 \
-                  --inference-path /v1/audio/transcriptions -l en
-              '';
-            };
 
             systemd.services.mock-llm = {
               wantedBy = [ "multi-user.target" ];

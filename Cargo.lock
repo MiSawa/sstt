@@ -1645,9 +1645,11 @@ name = "sstt-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "cpal",
  "hound",
+ "libc",
  "reqwest",
  "rubato",
  "serde",
