@@ -1,7 +1,10 @@
 #include <cstdint>
+#include <fcitx-config/configuration.h>
+#include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/dbus/bus.h>
 #include <fcitx-utils/eventloopinterface.h>
+#include <fcitx-utils/i18n.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysymgen.h>
 #include <fcitx-utils/log.h>
@@ -17,6 +20,7 @@
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -24,7 +28,25 @@
 
 #include <dbus_public.h>
 
+namespace fcitx {
+
+FCITX_CONFIG_ENUM(HotkeyMode, PushToTalk, Toggle);
+
+FCITX_CONFIGURATION(
+    SsttConfig,
+    KeyListOption hotkey{
+        this,
+        "Hotkey",
+        _("Hotkey"),
+        {Key(FcitxKey_F8)},
+        KeyListConstrain({KeyConstrainFlag::AllowModifierLess})};
+    Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::PushToTalk};);
+
+} // namespace fcitx
+
 namespace {
+
+using fcitx::HotkeyMode;
 
 const fcitx::LogCategory &ssttLog() {
   static const fcitx::LogCategory category("sstt", fcitx::LogLevel::Info);
@@ -35,6 +57,7 @@ const fcitx::LogCategory &ssttLog() {
 constexpr const char *kService = "dev.sstt.Daemon1";
 constexpr const char *kPath = "/dev/sstt/Daemon1";
 constexpr const char *kInterface = "dev.sstt.Daemon1";
+constexpr const char *kConfigFile = "conf/sstt.conf";
 constexpr uint64_t kCallTimeoutUsec = 5'000'000;
 constexpr uint64_t kAuxLifetimeUsec = 3'000'000;
 
@@ -53,11 +76,38 @@ struct Choosing : Session {
 
 using State = std::variant<Idle, Recording, Transcribing, Choosing>;
 
-bool isHotkey(const fcitx::Key &key) {
-  const fcitx::KeyStates modifiers{fcitx::KeyState::Ctrl, fcitx::KeyState::Alt,
-                                   fcitx::KeyState::Shift,
-                                   fcitx::KeyState::Super};
-  return key.sym() == FcitxKey_F8 && !(key.states() & modifiers);
+const fcitx::KeyStates kModifierStates{
+    fcitx::KeyState::Ctrl, fcitx::KeyState::Alt, fcitx::KeyState::Shift,
+    fcitx::KeyState::Super};
+
+struct Hold {
+  int code;
+  fcitx::KeySym sym;
+  fcitx::KeyStates modifiers;
+};
+
+Hold holdOf(const fcitx::Key &key) {
+  return {key.code(), key.sym(), key.states() & kModifierStates};
+}
+
+bool sameKey(const Hold &hold, const fcitx::Key &key) {
+  return hold.code == key.code() && (hold.code != 0 || hold.sym == key.sym());
+}
+
+bool releases(const Hold &hold, const fcitx::Key &key) {
+  return sameKey(hold, key) ||
+         (fcitx::Key::keySymToStates(key.sym()) & hold.modifiers);
+}
+
+bool stopsRecording(HotkeyMode mode, bool freshHotkeyPress,
+                    bool releasedHold) {
+  switch (mode) {
+  case HotkeyMode::PushToTalk:
+    return releasedHold;
+  case HotkeyMode::Toggle:
+    return freshHotkeyPress;
+  }
+  return false;
 }
 
 bool isSym(const fcitx::Key &key, std::initializer_list<uint32_t> syms) {
@@ -93,6 +143,8 @@ public:
       SSTT_LOG() << "the dbus module has no bus; sstt stays inert";
       return;
     }
+
+    reloadConfig();
 
     using fcitx::EventType;
     handlers_.emplace_back(instance_->watchEvent(
@@ -136,6 +188,14 @@ public:
           onCandidates(session, std::move(candidates));
           return true;
         });
+    transcribingMatch_ = bus_->addMatch(
+        fcitx::dbus::MatchRule("", kPath, kInterface, "Transcribing"),
+        [this](fcitx::dbus::Message &msg) {
+          uint64_t session = 0;
+          msg >> session;
+          onTranscribing(session);
+          return true;
+        });
     failedMatch_ =
         bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Failed"),
                        [this](fcitx::dbus::Message &msg) {
@@ -145,7 +205,20 @@ public:
                          onFailed(session, message);
                          return true;
                        });
-    SSTT_LOG() << "sstt ready: hold F8 to dictate";
+    SSTT_LOG() << "sstt ready";
+  }
+
+  const fcitx::Configuration *getConfig() const override { return &config_; }
+
+  void setConfig(const fcitx::RawConfig &raw) override {
+    config_.load(raw, true);
+    fcitx::safeSaveAsIni(config_, kConfigFile);
+    logConfig();
+  }
+
+  void reloadConfig() override {
+    fcitx::readAsIni(config_, kConfigFile);
+    logConfig();
   }
 
   void choose(size_t index) {
@@ -162,6 +235,11 @@ public:
   }
 
 private:
+  void logConfig() const {
+    SSTT_LOG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
+               << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey);
+  }
+
   Session *active() {
     return std::visit(
         [](auto &s) -> Session * {
@@ -177,27 +255,27 @@ private:
   void onKey(fcitx::KeyEvent &event) {
     auto *ic = event.inputContext();
     const auto key = event.rawKey();
-    const bool hotkey = isHotkey(key);
     const bool press = !event.isRelease();
+
+    const bool hotkey = press && key.checkKeyList(*config_.hotkey);
+    const bool repeat = press && held_ && sameKey(*held_, key);
+    const bool fresh = hotkey && !held_;
+    const bool released = !press && held_ && releases(*held_, key);
+    if (released) {
+      held_.reset();
+    }
 
     auto *session = active();
     if (!session) {
-      if (!hotkey) {
-        return;
-      }
-      if (!press) {
-        hotkeyDown_ = false;
-        return;
-      }
-      if (hotkeyDown_) {
+      if (repeat) {
         event.filterAndAccept();
         return;
       }
-      if (!eligible(ic)) {
+      if (!fresh || !eligible(ic)) {
         return;
       }
       event.filterAndAccept();
-      hotkeyDown_ = true;
+      held_ = holdOf(key);
       startRecording(ic);
       return;
     }
@@ -206,13 +284,15 @@ private:
       return;
     }
     event.filterAndAccept();
-    if (hotkey && !press) {
-      hotkeyDown_ = false;
+    if (fresh) {
+      held_ = holdOf(key);
+    }
+    if (std::holds_alternative<Recording>(state_) &&
+        stopsRecording(*config_.mode, fresh, released)) {
+      stopRecording();
+      return;
     }
     if (!press) {
-      if (hotkey && std::holds_alternative<Recording>(state_)) {
-        stopRecording();
-      }
       return;
     }
     if (isSym(key, {FcitxKey_Escape})) {
@@ -225,7 +305,7 @@ private:
   }
 
   void onLost(fcitx::InputContext *ic) {
-    hotkeyDown_ = false;
+    held_.reset();
     auto *session = active();
     if (session && (session->ic.get() == ic || session->ic.get() == nullptr)) {
       cancel();
@@ -273,7 +353,7 @@ private:
                                 });
   }
 
-  void stopRecording() {
+  uint64_t beginTranscribing() {
     auto *recording = std::get_if<Recording>(&state_);
     const auto id = recording->id;
     auto *ic = recording->ic.get();
@@ -281,6 +361,20 @@ private:
     if (ic) {
       showAux(ic, "文字起こし中…");
     }
+    return id;
+  }
+
+  void onTranscribing(uint64_t session) {
+    auto *recording = std::get_if<Recording>(&state_);
+    if (!recording || recording->id != session) {
+      return;
+    }
+    SSTT_LOG() << "session " << session << ": the daemon ended the recording";
+    beginTranscribing();
+  }
+
+  void stopRecording() {
+    const auto id = beginTranscribing();
     stopSlot_ = call("Stop", id)
                     .callAsync(kCallTimeoutUsec,
                                [this, id](fcitx::dbus::Message &reply) {
@@ -385,10 +479,11 @@ private:
   fcitx::dbus::Bus *bus_ = nullptr;
   State state_ = Idle{};
   uint64_t nextSession_ = 1;
-  bool hotkeyDown_ = false;
+  std::optional<Hold> held_;
+  fcitx::SsttConfig config_;
   fcitx::TrackableObjectReference<fcitx::InputContext> surroundingUpdated_;
-  std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, failedMatch_, startSlot_,
-      stopSlot_;
+  std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, failedMatch_,
+      transcribingMatch_, startSlot_, stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;
