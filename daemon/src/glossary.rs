@@ -10,13 +10,19 @@ impl Glossary {
         Self { file }
     }
 
-    pub fn keywords(&self) -> String {
-        let text = self
-            .file
+    fn read(&self) -> String {
+        self.file
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        keywords(&text)
+            .unwrap_or_default()
+    }
+
+    pub fn keywords(&self) -> String {
+        keywords(&self.read())
+    }
+
+    pub fn terms(&self) -> Vec<String> {
+        terms(&self.read())
     }
 }
 
@@ -27,6 +33,15 @@ pub fn keywords(glossary: &str) -> String {
         .filter(|line| !line.is_empty() && !line.starts_with('='))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The written form of each entry: the part before `=`.
+pub fn terms(glossary: &str) -> Vec<String> {
+    keywords(glossary)
+        .lines()
+        .map(|line| line.split('=').next().unwrap_or(line).trim().to_owned())
+        .filter(|term| !term.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -54,5 +69,14 @@ mod tests {
             Glossary::new(Some("/nonexistent/glossary".into())).keywords(),
             ""
         );
+    }
+
+    #[test]
+    fn terms_are_the_written_forms() {
+        assert_eq!(
+            terms("Haas=ハース\nAIモデル\n=x\nThird Intelligence = サード\n"),
+            ["Haas", "AIモデル", "Third Intelligence"]
+        );
+        assert!(Glossary::new(None).terms().is_empty());
     }
 }

@@ -11,6 +11,7 @@ pub struct Http {
     pub model: String,
     pub language: String,
     pub api_key_file: Option<PathBuf>,
+    pub prompt_max_bytes: usize,
 }
 
 impl Default for Http {
@@ -20,6 +21,7 @@ impl Default for Http {
             model: "whisper-1".into(),
             language: "ja".into(),
             api_key_file: None,
+            prompt_max_bytes: 600,
         }
     }
 }
@@ -257,6 +259,16 @@ mod tests {
         assert_eq!(http.base_url, "https://api.example/v1");
         assert_eq!(http.api_key_file, Some("/run/key".into()));
         assert_eq!(http.language, "ja");
+        assert_eq!(http.prompt_max_bytes, 600);
+    }
+
+    #[test]
+    fn the_prompt_limit_is_a_setting_and_zero_is_allowed() {
+        let config = parse("[stt]\ntype = \"http\"\nprompt_max_bytes = 0\n").unwrap();
+        let Stt::Http(http) = config.stt else {
+            panic!("{:?}", config.stt)
+        };
+        assert_eq!(http.prompt_max_bytes, 0);
     }
 
     #[test]
