@@ -63,6 +63,13 @@ def clear_document():
     assert saved_text() == "", saved_text()
 
 
+def select_back(n):
+    machine.send_key("end")
+    for _ in range(n):
+        machine.send_key("shift-left")
+    machine.sleep(1)
+
+
 def dictate(wav, hold_ms=1500):
     machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
     n = count("aux: 録音中…")
@@ -193,7 +200,7 @@ try:
         machine.send_chars("keep")
         save()
         assert saved_text().strip() == "keep", saved_text()
-        machine.send_key("ctrl-a")
+        select_back(4)
         c = count("1 candidate(s)")
         dictate(jfk, 1500)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
@@ -208,7 +215,7 @@ try:
         assert saved_text().strip() == "keep", saved_text()
 
     with subtest("confirming a candidate over a selection replaces the selection"):
-        machine.send_key("ctrl-a")
+        select_back(4)
         c = count("1 candidate(s)")
         dictate(jfk, 1500)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
