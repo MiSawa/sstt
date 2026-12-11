@@ -120,11 +120,11 @@
             {
               category = "run";
               name = "sstt-run";
-              help = "build the addon, run the daemon on speech.cpp model NAME (default: qwen3-asr-0.6b; LANGUAGE=ja) and fcitx5 with the addon; on exit stop the daemon and restore your fcitx5";
+              help = "build the addon, run the daemon on speech.cpp model NAME (default: haas-ja-v1.0; LANGUAGE as in daemon-worker) and fcitx5 with the addon; on exit stop the daemon and restore your fcitx5";
               command = ''
                 set -euo pipefail
                 addon-build
-                setsid daemon-worker "''${1:-qwen3-asr-0.6b}" &
+                setsid daemon-worker "''${1:-haas-ja-v1.0}" &
                 daemon=$!
                 cleanup() {
                   trap - EXIT INT TERM
