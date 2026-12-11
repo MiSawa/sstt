@@ -2,7 +2,7 @@
 {
   imports = [ inputs.devshell.flakeModule ];
   perSystem =
-    { pkgs, ... }:
+    { pkgs, self', ... }:
     {
       devshells.default =
         let
@@ -81,6 +81,13 @@
               '';
             }
             {
+              name = "speech-model";
+              help = "fetch a speech.cpp model into $PRJ_ROOT/.data/speech-models and print its path (e.g. `speech-model qwen3-asr-0.6b`)";
+              command = ''
+                SPEECH_MODEL_DIR="$PRJ_ROOT/.data/speech-models" exec speech pull "$@"
+              '';
+            }
+            {
               name = "whisper-serve";
               help = "serve $PRJ_ROOT/.data/ggml-<model>.bin on 127.0.0.1:8080/v1/audio/transcriptions (default model: small)";
               command = ''
@@ -89,7 +96,10 @@
               '';
             }
           ];
-          devshell.packages = builtins.attrValues {
+          devshell.packages = [
+            self'.packages.speech-cpp
+          ]
+          ++ builtins.attrValues {
             inherit (pkgs)
               rust-combined
               gcc
