@@ -188,7 +188,7 @@ try:
         save()
         assert saved_text() == "", saved_text()
 
-    with subtest("Esc on an inline candidate over a selection loses the selection"):
+    with subtest("Esc on a candidate over a selection keeps the selection"):
         clear_document()
         machine.send_chars("keep")
         save()
@@ -197,13 +197,29 @@ try:
         c = count("1 candidate(s)")
         dictate(jfk, 1500)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
-        machine.screenshot("inline-over-selection")
+        machine.sleep(1)
+        machine.screenshot("selection-window")
+        screen = machine.get_screen_text()
+        machine.log(f"screen text: {screen!r}")
+        assert "fellow" in screen, screen
         machine.send_key("esc")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "keep", saved_text()
+
+    with subtest("confirming a candidate over a selection replaces the selection"):
+        machine.send_key("ctrl-a")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
         machine.send_key("1")
         machine.sleep(1)
         save()
-        assert saved_text().strip() == "1", saved_text()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text, text
+        assert "keep" not in text, text
 
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:

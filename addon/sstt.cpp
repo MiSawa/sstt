@@ -9,6 +9,7 @@
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
 #include <fcitx/addonmanager.h>
+#include <fcitx/candidatelist.h>
 #include <fcitx/event.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
@@ -42,6 +43,7 @@ struct Idle {};
 struct Session {
   fcitx::TrackableObjectReference<fcitx::InputContext> ic;
   uint64_t id;
+  bool overSelection;
 };
 struct Recording : Session {};
 struct Transcribing : Session {};
@@ -69,6 +71,19 @@ bool isSym(const fcitx::Key &key, std::initializer_list<uint32_t> syms) {
 
 } // namespace
 
+class Sstt;
+
+class Candidate : public fcitx::CandidateWord {
+public:
+  Candidate(Sstt *owner, size_t index, const std::string &text)
+      : fcitx::CandidateWord(fcitx::Text(text)), owner_(owner), index_(index) {}
+  void select(fcitx::InputContext *ic) const override;
+
+private:
+  Sstt *owner_;
+  size_t index_;
+};
+
 class Sstt : public fcitx::AddonInstance {
 public:
   explicit Sstt(fcitx::Instance *instance) : instance_(instance) {
@@ -94,6 +109,17 @@ public:
                 static_cast<fcitx::InputContextEvent &>(event).inputContext());
           }));
     }
+    handlers_.emplace_back(instance_->watchEvent(
+        EventType::InputContextFocusIn,
+        fcitx::EventWatcherPhase::PreInputMethod,
+        [this](fcitx::Event &) { surroundingUpdated_ = {}; }));
+    handlers_.emplace_back(instance_->watchEvent(
+        EventType::InputContextSurroundingTextUpdated,
+        fcitx::EventWatcherPhase::PreInputMethod, [this](fcitx::Event &event) {
+          surroundingUpdated_ = static_cast<fcitx::InputContextEvent &>(event)
+                                    .inputContext()
+                                    ->watch();
+        }));
     handlers_.emplace_back(instance_->watchEvent(
         EventType::InputContextReset, fcitx::EventWatcherPhase::PreInputMethod,
         [this](fcitx::Event &event) {
@@ -122,17 +148,20 @@ public:
     SSTT_LOG() << "sstt ready: hold F8 to dictate";
   }
 
-private:
-  void confirm() {
-    auto &choosing = std::get<Choosing>(state_);
-    auto *ic = choosing.ic.get();
-    const auto text = choosing.candidates.front();
+  void choose(size_t index) {
+    auto *choosing = std::get_if<Choosing>(&state_);
+    if (!choosing || index >= choosing->candidates.size()) {
+      return;
+    }
+    auto *ic = choosing->ic.get();
+    const auto text = choosing->candidates[index];
     finish(ic);
     if (ic && ic->hasFocus()) {
       ic->commitString(text);
     }
   }
 
+private:
   Session *active() {
     return std::visit(
         [](auto &s) -> Session * {
@@ -191,7 +220,7 @@ private:
     } else if (std::holds_alternative<Choosing>(state_) &&
                isSym(key, {FcitxKey_1, FcitxKey_KP_1, FcitxKey_Return,
                            FcitxKey_KP_Enter, FcitxKey_space})) {
-      confirm();
+      choose(0);
     }
   }
 
@@ -227,7 +256,11 @@ private:
 
   void startRecording(fcitx::InputContext *ic) {
     const auto id = nextSession_++;
-    state_ = Recording{{ic->watch(), id}};
+    const auto &surrounding = ic->surroundingText();
+    const bool overSelection = surroundingUpdated_.get() == ic &&
+                               surrounding.isValid() &&
+                               surrounding.cursor() != surrounding.anchor();
+    state_ = Recording{{ic->watch(), id, overSelection}};
     showAux(ic, "録音中…");
     startSlot_ = call("Start", id)
                      .callAsync(kCallTimeoutUsec,
@@ -244,7 +277,7 @@ private:
     auto *recording = std::get_if<Recording>(&state_);
     const auto id = recording->id;
     auto *ic = recording->ic.get();
-    state_ = Transcribing{{recording->ic, id}};
+    state_ = Transcribing{{recording->ic, id, recording->overSelection}};
     if (ic) {
       showAux(ic, "文字起こし中…");
     }
@@ -284,15 +317,24 @@ private:
     }
     SSTT_LOG() << "session " << session << ": " << candidates.size()
                << " candidate(s)";
-    fcitx::Text preedit;
-    preedit.append(candidates.front(), {fcitx::TextFormatFlag::Underline,
-                                        fcitx::TextFormatFlag::DontCommit});
-    preedit.setCursor(static_cast<int>(candidates.front().size()));
     ic->inputPanel().reset();
-    ic->inputPanel().setClientPreedit(preedit);
-    ic->updatePreedit();
+    if (transcribing->overSelection) {
+      auto list = std::make_unique<fcitx::CommonCandidateList>();
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        list->append<Candidate>(this, i, candidates[i]);
+      }
+      ic->inputPanel().setCandidateList(std::move(list));
+    } else {
+      fcitx::Text preedit;
+      preedit.append(candidates.front(), {fcitx::TextFormatFlag::Underline,
+                                          fcitx::TextFormatFlag::DontCommit});
+      preedit.setCursor(static_cast<int>(candidates.front().size()));
+      ic->inputPanel().setClientPreedit(preedit);
+      ic->updatePreedit();
+    }
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
-    state_ = Choosing{{transcribing->ic, session}, std::move(candidates)};
+    state_ = Choosing{{transcribing->ic, session, transcribing->overSelection},
+                      std::move(candidates)};
   }
 
   void onFailed(uint64_t session, const std::string &message) {
@@ -344,12 +386,15 @@ private:
   State state_ = Idle{};
   uint64_t nextSession_ = 1;
   bool hotkeyDown_ = false;
+  fcitx::TrackableObjectReference<fcitx::InputContext> surroundingUpdated_;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, failedMatch_, startSlot_,
       stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;
 };
+
+void Candidate::select(fcitx::InputContext *) const { owner_->choose(index_); }
 
 class SsttFactory : public fcitx::AddonFactory {
 public:

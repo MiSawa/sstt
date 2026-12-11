@@ -46,6 +46,7 @@
                 settings = {
                   "org/gnome/desktop/session".idle-delay = pkgs.lib.gvariant.mkUint32 0;
                   "org/gnome/desktop/screensaver".lock-enabled = false;
+                  "org/gnome/shell".enabled-extensions = [ "kimpanel@kde.org" ];
                 };
               }
             ];
@@ -71,7 +72,10 @@
               "${pkgsOuter.gnome-shell}/bin/gnome-shell --unsafe-mode"
             ];
 
-            environment.systemPackages = [ pkgs.gnome-text-editor ];
+            environment.systemPackages = [
+              pkgs.gnome-text-editor
+              pkgs.gnomeExtensions.kimpanel
+            ];
 
             systemd.services.whisper-server = {
               wantedBy = [ "multi-user.target" ];
