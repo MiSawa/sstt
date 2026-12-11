@@ -1,14 +1,19 @@
+use std::time::Duration;
+
 use anyhow::Result;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use zbus::{Connection, interface, message::Header};
 
 use crate::{
     audio::{Recorder, Source, encode_wav, has_speech},
+    config,
     session::{Action, Event, Signal, State, step},
     stt::Client,
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
+const WATCHDOG_PERIOD: Duration = Duration::from_millis(250);
+
 pub const PATH: &str = "/dev/sstt/Daemon1";
 
 pub struct Interface {
@@ -31,7 +36,7 @@ impl Interface {
     }
 }
 
-pub async fn serve(source: Source, client: Client) -> Result<()> {
+pub async fn serve(source: Source, client: Client, limits: config::Recording) -> Result<()> {
     let (events, mut inbox) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()
         .name(NAME)
@@ -49,8 +54,29 @@ pub async fn serve(source: Source, client: Client) -> Result<()> {
     let mut state = State::Idle;
     let mut capture: Option<Recorder> = None;
     let mut transcription: Option<JoinHandle<()>> = None;
+    let mut recording_since = Instant::now();
+    let mut watchdog = tokio::time::interval(WATCHDOG_PERIOD);
 
-    while let Some(event) = inbox.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = inbox.recv() => match event {
+                Some(event) => event,
+                None => break,
+            },
+            _ = watchdog.tick() => match (&state, &capture) {
+                (State::Recording { id, .. }, Some(recorder)) => {
+                    let id = *id;
+                    if recording_since.elapsed().as_secs_f64() >= limits.max_seconds {
+                        Event::LimitReached { id }
+                    } else if recorder.silent_for(limits.silence_seconds) {
+                        Event::SilenceDetected { id }
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            },
+        };
         let (next, actions) = step(state.clone(), event);
         let id = match &next {
             State::Idle => 0,
@@ -63,7 +89,10 @@ pub async fn serve(source: Source, client: Client) -> Result<()> {
         for action in actions {
             match action {
                 Action::OpenCapture => match Recorder::open(&source) {
-                    Ok(recorder) => capture = Some(recorder),
+                    Ok(recorder) => {
+                        capture = Some(recorder);
+                        recording_since = Instant::now();
+                    }
                     Err(e) => {
                         let _ = events.send(Event::CaptureFailed {
                             id,

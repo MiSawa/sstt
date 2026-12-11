@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Run { wav } => {
             let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);
-            daemon::serve(source, client).await
+            daemon::serve(source, client, config.recording).await
         }
         Command::Transcribe { wav } => {
             let samples = audio::read_wav_16k(&wav)?;

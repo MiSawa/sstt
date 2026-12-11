@@ -14,6 +14,12 @@ pub enum Event {
     Stop {
         id: u64,
     },
+    LimitReached {
+        id: u64,
+    },
+    SilenceDetected {
+        id: u64,
+    },
     Cancel {
         id: u64,
     },
@@ -59,7 +65,12 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
             actions.push(Action::OpenCapture);
             (State::Recording { id, owner }, actions)
         }
-        (State::Recording { id, owner }, Event::Stop { id: stop }) if id == stop => (
+        (
+            State::Recording { id, owner },
+            Event::Stop { id: stop }
+            | Event::LimitReached { id: stop }
+            | Event::SilenceDetected { id: stop },
+        ) if id == stop => (
             State::Transcribing {
                 id,
                 owner: owner.clone(),
@@ -189,6 +200,39 @@ mod tests {
                 Action::BeginTranscription
             ]
         );
+    }
+
+    #[test]
+    fn the_limit_and_silence_stop_a_recording_like_a_stop() {
+        for event in [
+            Event::LimitReached { id: 1 },
+            Event::SilenceDetected { id: 1 },
+        ] {
+            assert_eq!(
+                step(recording(1), event),
+                step(recording(1), Event::Stop { id: 1 })
+            );
+        }
+    }
+
+    #[test]
+    fn the_limit_and_silence_leave_other_sessions_and_states_alone() {
+        for event in [
+            Event::LimitReached { id: 9 },
+            Event::SilenceDetected { id: 9 },
+        ] {
+            assert_eq!(step(recording(1), event), (recording(1), vec![]));
+        }
+        for event in [
+            Event::LimitReached { id: 1 },
+            Event::SilenceDetected { id: 1 },
+        ] {
+            assert_eq!(
+                step(transcribing(1), event.clone()),
+                (transcribing(1), vec![])
+            );
+            assert_eq!(step(State::Idle, event), (State::Idle, vec![]));
+        }
     }
 
     #[test]

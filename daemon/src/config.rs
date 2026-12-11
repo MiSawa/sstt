@@ -23,10 +23,27 @@ impl Default for Stt {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Recording {
+    pub max_seconds: f64,
+    pub silence_seconds: f64,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            max_seconds: 120.0,
+            silence_seconds: 15.0,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub stt: Stt,
+    pub recording: Recording,
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -63,6 +80,16 @@ mod tests {
         assert_eq!(config.stt.base_url, "https://api.example/v1");
         assert_eq!(config.stt.api_key_file, Some("/run/key".into()));
         assert_eq!(config.stt.language, "ja");
+    }
+
+    #[test]
+    fn recording_section_overrides_one_limit_and_keeps_the_other() {
+        let config = parse("[recording]\nmax_seconds = 10\n").unwrap();
+        assert_eq!(config.recording.max_seconds, 10.0);
+        assert_eq!(
+            config.recording.silence_seconds,
+            Recording::default().silence_seconds
+        );
     }
 
     #[test]
