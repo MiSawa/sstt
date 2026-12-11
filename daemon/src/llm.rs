@@ -13,6 +13,10 @@ const DEFAULT_SYSTEM_PROMPT: &str = "あなたは音声入力の文字起こし�
 意味を足さず、文脈の文を繰り返しません。\
 案は 1 つから 3 つで、1 行だけの --- で区切ります。説明、前置き、番号は書きません。";
 
+const DEFAULT_REWRITE_PROMPT: &str = "あなたは選ばれた文章を、指示に従って書き換える編集者です。\
+<selection> が書き換える対象、<instruction> が音声で聞き取った指示で、聞き違いがあれば意図に近い解釈をします。\
+指示を満たした書き換え後の文章だけを出します。説明、前置き、引用符、コードブロックは書きません。";
+
 const CANDIDATE_DELIMITER: &str = "---";
 
 fn seconds(value: f64) -> Duration {
@@ -164,14 +168,27 @@ pub fn user_message(before: &str, after: &str, raw: &str) -> String {
     format!("<before>{before}</before>\n<after>{after}</after>\n<transcript>{raw}</transcript>")
 }
 
+pub fn rewrite_message(selection: &str, instruction: &str) -> String {
+    format!("<selection>{selection}</selection>\n<instruction>{instruction}</instruction>")
+}
+
 pub struct Client {
     http: reqwest::Client,
     group: LlmGroup,
     api_key: Option<String>,
+    default_prompt: &'static str,
 }
 
 impl Client {
     pub fn new(group: LlmGroup) -> Result<Self> {
+        Self::with_prompt(group, DEFAULT_SYSTEM_PROMPT)
+    }
+
+    pub fn rewriter(group: LlmGroup) -> Result<Self> {
+        Self::with_prompt(group, DEFAULT_REWRITE_PROMPT)
+    }
+
+    fn with_prompt(group: LlmGroup, default_prompt: &'static str) -> Result<Self> {
         let api_key = group
             .api_key_file
             .as_ref()
@@ -188,6 +205,7 @@ impl Client {
             http,
             group,
             api_key,
+            default_prompt,
         })
     }
 
@@ -196,7 +214,7 @@ impl Client {
             .group
             .system_prompt
             .clone()
-            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned());
+            .unwrap_or_else(|| self.default_prompt.to_owned());
         let glossary = self
             .group
             .glossary_file
@@ -220,6 +238,23 @@ impl Client {
         .await
         .map_err(|_| anyhow!("timed out"))??;
         Ok(split_candidates(&strip_think(&reply), raw))
+    }
+
+    pub async fn rewrite(&self, selection: &str, instruction: &str) -> Result<Vec<String>> {
+        let system = self.system_prompt();
+        let user = rewrite_message(selection, instruction);
+        let reply = timeout(
+            seconds(self.group.total_seconds),
+            self.complete(&system, &user),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out"))??;
+        let result = strip_think(&reply);
+        Ok(if result.is_empty() {
+            vec![]
+        } else {
+            vec![result]
+        })
     }
 
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
@@ -506,6 +541,44 @@ mod tests {
             client.refine("b", "a", "raw").await.unwrap(),
             vec!["fixed", "alt"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_is_the_whole_reply_with_the_thinking_stripped() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>x</think>line one\\n---\\nline two\\n\"}}]}\n\ndata: [DONE]\n\n";
+        let url =
+            server::serve(move |_| Some(server::http("200 OK", "text/event-stream", body))).await;
+        let client = Client::rewriter(LlmGroup {
+            base_url: url,
+            ..group(None)
+        })
+        .unwrap();
+        assert_eq!(
+            client.rewrite("sel", "translate").await.unwrap(),
+            vec!["line one\n---\nline two"]
+        );
+    }
+
+    #[test]
+    fn the_rewrite_message_carries_the_selection_and_the_instruction() {
+        assert_eq!(
+            rewrite_message("S", "I"),
+            "<selection>S</selection>\n<instruction>I</instruction>"
+        );
+    }
+
+    #[test]
+    fn the_rewriter_and_the_refiner_have_their_own_default_prompts() {
+        let rewriter = Client::rewriter(group(None)).unwrap();
+        let refiner = Client::new(group(None)).unwrap();
+        assert!(rewriter.system_prompt().contains("<instruction>"));
+        assert!(!refiner.system_prompt().contains("<instruction>"));
+        let own = Client::rewriter(LlmGroup {
+            system_prompt: Some("mine".into()),
+            ..group(None)
+        })
+        .unwrap();
+        assert_eq!(own.system_prompt(), "mine");
     }
 
     #[tokio::test]

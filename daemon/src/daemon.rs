@@ -12,7 +12,7 @@ use zbus::{Connection, OwnedVariant, interface, message::Header};
 use crate::{
     audio::{Recorder, Source, has_speech},
     config, llm,
-    session::{Action, Context, Event, Signal, State, step},
+    session::{Action, Context, Event, Kind, Selection, Signal, State, step},
     stt::Transcriber,
     worker::Job,
 };
@@ -30,6 +30,14 @@ fn text_of(context: &HashMap<String, OwnedVariant>, key: &str) -> String {
         .and_then(|v| <&str>::try_from(v).ok())
         .unwrap_or_default()
         .to_owned()
+}
+
+fn kind_of(context: &HashMap<String, OwnedVariant>) -> Kind {
+    if text_of(context, "mode") == "rewrite" {
+        Kind::Rewrite(Selection(text_of(context, "selection")))
+    } else {
+        Kind::Dictate(context_of(context))
+    }
 }
 
 fn context_of(context: &HashMap<String, OwnedVariant>) -> Context {
@@ -58,7 +66,7 @@ impl Interface {
         let _ = self.events.send(Event::Start {
             id: session,
             owner,
-            context: context_of(&context),
+            kind: kind_of(&context),
         });
     }
 
@@ -75,6 +83,7 @@ pub async fn serve(
     source: Source,
     transcriber: Transcriber,
     refiner: Option<llm::Client>,
+    rewriter: Option<llm::Client>,
     limits: config::Recording,
 ) -> Result<()> {
     let (events, mut inbox) = mpsc::unbounded_channel();
@@ -92,6 +101,7 @@ pub async fn serve(
 
     let transcriber = Arc::new(transcriber);
     let refiner = refiner.map(Arc::new);
+    let rewriter = rewriter.map(Arc::new);
     let mut state = State::Idle;
     let mut capture: Option<Recorder> = None;
     let mut transcription: Option<JoinHandle<()>> = None;
@@ -185,7 +195,10 @@ pub async fn serve(
                 Action::BeginTranscription => {
                     let recorder = capture.take();
                     let before = match &state {
-                        State::Transcribing { context, .. } => context.before.clone(),
+                        State::Transcribing {
+                            kind: Kind::Dictate(context),
+                            ..
+                        } => context.before.clone(),
                         _ => String::new(),
                     };
                     transcribing_id = Some(id);
@@ -215,6 +228,24 @@ pub async fn serve(
                         };
                         if let Err(e) = &outcome {
                             eprintln!("sstt-daemon: refinement failed: {e:#}");
+                        }
+                        let outcome = outcome.map_err(|e| format!("{e:#}"));
+                        let _ = events.send(Event::Refined { id, outcome });
+                    }));
+                }
+                Action::BeginRewrite {
+                    selection,
+                    instruction,
+                } => {
+                    let rewriter = rewriter.clone();
+                    let events = events.clone();
+                    refinement = Some(tokio::spawn(async move {
+                        let outcome = match rewriter {
+                            Some(rewriter) => rewriter.rewrite(&selection.0, &instruction).await,
+                            None => Err(anyhow::anyhow!("書き換えの LLM が設定されていません")),
+                        };
+                        if let Err(e) = &outcome {
+                            eprintln!("sstt-daemon: rewrite failed: {e:#}");
                         }
                         let outcome = outcome.map_err(|e| format!("{e:#}"));
                         let _ = events.send(Event::Refined { id, outcome });
@@ -272,6 +303,11 @@ async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
         Signal::Loading(loading) => {
             connection
                 .emit_signal(Some(to), PATH, NAME, "Loading", &(id, loading))
+                .await
+        }
+        Signal::Instruction(text) => {
+            connection
+                .emit_signal(Some(to), PATH, NAME, "Instruction", &(id, text))
                 .await
         }
         Signal::Candidates(candidates) => {

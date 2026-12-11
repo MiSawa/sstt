@@ -48,17 +48,22 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Run { wav } => {
             let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);
+            let with_glossary = |group: config::LlmGroup| config::LlmGroup {
+                glossary_file: glossary_file.clone(),
+                ..group
+            };
             let refiner = config
                 .llm
                 .candidates
-                .map(|group| {
-                    llm::Client::new(config::LlmGroup {
-                        glossary_file,
-                        ..group
-                    })
-                })
+                .clone()
+                .map(|group| llm::Client::new(with_glossary(group)))
                 .transpose()?;
-            daemon::serve(source, transcriber, refiner, config.recording).await
+            let rewriter = config
+                .llm
+                .rewrite_group()
+                .map(|group| llm::Client::rewriter(with_glossary(group)))
+                .transpose()?;
+            daemon::serve(source, transcriber, refiner, rewriter, config.recording).await
         }
         Command::Transcribe { wav, before } => {
             let samples = audio::read_wav_16k(&wav)?;
