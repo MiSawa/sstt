@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MODE_FILE = "/tmp/mock-mode"
 REQUEST_LOG = "/tmp/mock-requests.jsonl"
 REPLY = "REFINED fellow Americans"
+REWRITE_REPLY = "ZQREWRITE"
+LONG_REWRITE_REPLY = "ZQLONG " + "0123456789 " * 12 + "\nZQTAIL"
 
 
 def mode():
@@ -34,7 +36,9 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(5)
             if current == "stall":
                 time.sleep(30)
-            self.stream() if json.loads(body).get("stream") else self.whole()
+            request = json.loads(body)
+            reply = self.reply_text(request, current)
+            self.stream(reply) if request.get("stream") else self.whole(reply)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
@@ -45,11 +49,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def whole(self):
-        payload = json.dumps({"choices": [{"message": {"content": REPLY}}]}).encode()
+    def reply_text(self, request, current):
+        if "<instruction>" not in request["messages"][-1]["content"]:
+            return REPLY
+        return LONG_REWRITE_REPLY if current == "long" else REWRITE_REPLY
+
+    def whole(self, reply):
+        payload = json.dumps({"choices": [{"message": {"content": reply}}]}).encode()
         self.reply(200, "application/json", payload)
 
-    def stream(self):
+    def stream(self, reply):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
@@ -60,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
             'data: {"choices":[{"delta":{"role":"assistant","content":null}}]}',
             'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}',
             'data: {"choices":[{"delta":{"content":"<think>hidden</think>"}}]}',
-            'data: {"choices":[{"delta":{"content":%s}}]}' % json.dumps(REPLY),
+            'data: {"choices":[{"delta":{"content":%s}}]}' % json.dumps(reply),
             'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
             "data: [DONE]",
         ]

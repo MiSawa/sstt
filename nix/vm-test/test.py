@@ -27,8 +27,8 @@ def key_event(qcode, down):
     qmp.send("input-send-event", args)
 
 
-def hold_f8(ms):
-    machine.send_monitor_command(f"sendkey f8 {ms}")
+def hold_f8(ms, key="f8"):
+    machine.send_monitor_command(f"sendkey {key} {ms}")
 
 
 def wait_log(pattern, before, what, timeout=60):
@@ -71,28 +71,50 @@ def select_back(n):
     machine.sleep(1)
 
 
-def set_mode(mode):
-    n = count(f"config: mode={mode}")
+def set_option(key, value, logged):
+    n = count(logged)
     machine.succeed(
-        "cat > /tmp/set-mode.sh <<'EOF'\n"
+        "cat > /tmp/set-option.sh <<'EOF'\n"
         "gdbus call --session -d org.fcitx.Fcitx5 -o /controller"
         " -m org.fcitx.Fcitx.Controller1.SetConfig"
-        ' "fcitx://config/addon/sstt" "<{\'Mode\': <\'$1\'>}>"\n'
+        ' "fcitx://config/addon/sstt" "<{\'$1\': <\'$2\'>}>"\n'
         "EOF"
     )
-    machine.succeed(as_alice(f"sh /tmp/set-mode.sh {mode}"))
-    wait_log(f"config: mode={mode}", n, f"mode {mode}", 30)
+    machine.succeed(as_alice(f"sh /tmp/set-option.sh {key} {value}"))
+    wait_log(logged, n, f"{key}={value}", 30)
+
+
+def set_rewrite_on_selection(on):
+    set_option("RewriteOnSelection", "True" if on else "False", f"rewrite_on_selection={'on' if on else 'off'}")
+
+
+def set_mode(mode):
+    set_option("Mode", mode, f"config: mode={mode}")
     conf = machine.succeed("cat /home/alice/.config/fcitx5/conf/sstt.conf")
     machine.log(f"sstt.conf: {conf!r}")
     assert ("\nMode=Toggle" in "\n" + conf) == (mode == "Toggle"), conf
 
 
-def dictate(wav, hold_ms=1500):
+def dictate(wav, hold_ms=1500, key="f8"):
     machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
     n = count("aux: 録音中…")
-    hold_f8(hold_ms)
+    hold_f8(hold_ms, key)
     wait_log("aux: 録音中…", n, "recording")
     return n
+
+
+def select_inside(after, chosen):
+    machine.send_key("end")
+    for _ in range(after):
+        machine.send_key("left")
+    for _ in range(chosen):
+        machine.send_key("shift-left")
+    machine.sleep(1)
+
+
+def rewrites_sent(since):
+    sent = [json.loads(line) for line in mock_requests().splitlines()][since:]
+    return [b for b in sent if "<instruction>" in b["messages"][-1]["content"]]
 
 
 def set_llm(mode):
@@ -239,6 +261,9 @@ try:
         save()
         assert saved_text() == "", saved_text()
 
+    assert count("rewrite_on_selection=on") >= 1, "the switch is not on by default"
+    set_rewrite_on_selection(False)
+
     with subtest("Esc on a candidate over a selection keeps the selection"):
         clear_document()
         machine.send_chars("keep")
@@ -271,6 +296,8 @@ try:
         machine.log(f"file content: {text!r}")
         assert "fellow Americans" in text, text
         assert "keep" not in text, text
+
+    set_rewrite_on_selection(True)
 
     with subtest("the daemon stops a recording at its limit when no release arrives"):
         clear_document()
@@ -472,6 +499,185 @@ try:
         text = saved_text()
         machine.log(f"file content: {text!r}")
         assert "fellow Americans" in text and "FORGED" not in text, text
+
+
+    with subtest("the rewrite hotkey over a selection replaces it with the mock's rewrite"):
+        clear_document()
+        machine.send_chars("alpha Quartz zebra beta")
+        set_llm("ok")
+        select_inside(5, 12)
+        requests = len(mock_requests().splitlines())
+        edge = count("the selection touches an end")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500, "f9")
+        wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
+        machine.sleep(1)
+        machine.screenshot("rewrite-window")
+        screen = machine.get_screen_text()
+        machine.log(f"screen text: {screen!r}")
+        assert "fellow" in screen, screen
+        assert "Quartz" in screen, screen
+        assert count("the selection touches an end") == edge
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.strip() == "alpha ZQREWRITE beta", text
+        sent = rewrites_sent(requests)
+        assert len(sent) == 1, sent
+        body = sent[0]
+        user = body["messages"][-1]["content"]
+        assert "<selection>Quartz zebra</selection>" in user, user
+        assert "<instruction>" in user and "fellow" in user, user
+        assert body["model"] == "mock-rewrite", body
+        assert body["temperature"] == 0 and body["stream"] is True, body
+
+    with subtest("a selection touching the end of the text is warned about"):
+        clear_document()
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        edge = count("the selection touches an end")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500, "f9")
+        wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
+        machine.sleep(1)
+        machine.screenshot("rewrite-edge")
+        assert count("the selection touches an end") == edge + 1
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "ZQREWRITE", saved_text()
+
+    with subtest("Esc on a rewrite leaves the selection"):
+        clear_document()
+        machine.send_chars("keep me")
+        select_back(7)
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500, "f9")
+        wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
+        machine.send_key("esc")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "keep me", saved_text()
+        machine.send_chars("X")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "X", saved_text()
+
+    with subtest("the dictation hotkey over a selection rewrites while the switch is on"):
+        clear_document()
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        requests = len(mock_requests().splitlines())
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
+        machine.sleep(1)
+        machine.screenshot("rewrite-by-dictation-hotkey")
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "ZQREWRITE", saved_text()
+        assert len(rewrites_sent(requests)) == 1
+
+    with subtest("the dictation hotkey over a selection dictates while the switch is off"):
+        set_rewrite_on_selection(False)
+        clear_document()
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        requests = len(mock_requests().splitlines())
+        c = count("1 candidate(s)")
+        added = count("candidate added (total 2)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "dictation candidate shown", 900)
+        wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
+        machine.sleep(1)
+        screen = machine.get_screen_text()
+        assert "fellow" in screen and "ZQREWRITE" not in screen, screen
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "ZQREWRITE" not in text, text
+        assert len(rewrites_sent(requests)) == 0
+        clear_document()
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500, "f9")
+        wait_log("1 candidate(s)", c, "rewrite by its own hotkey with the switch off", 900)
+        machine.send_key("esc")
+        machine.sleep(1)
+        set_rewrite_on_selection(True)
+
+    with subtest("the rewrite hotkey without a selection starts nothing"):
+        clear_document()
+        machine.send_chars("abc")
+        machine.sleep(1)
+        shown = count("aux: 書き換えるには")
+        recording = count("aux: 録音中…")
+        started = count("-> Recording")
+        hold_f8(1500, "f9")
+        wait_log("aux: 書き換えるには", shown, "rewrite refused without a selection")
+        machine.sleep(1)
+        machine.screenshot("rewrite-no-selection")
+        assert count("aux: 録音中…") == recording
+        assert count("-> Recording") == started
+        assert count("aux: 書き換えるには") == shown + 1
+        save()
+        assert saved_text().strip() == "abc", saved_text()
+
+    with subtest("a failed rewrite is reported and the selection is left alone"):
+        clear_document()
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        set_llm("error")
+        failed = count("failed: llm returned 500")
+        dictate(jfk, 1500, "f9")
+        wait_log("failed: llm returned 500", failed, "rewrite failed", 900)
+        machine.sleep(1)
+        machine.screenshot("rewrite-failed")
+        save()
+        assert saved_text().strip() == "Quartz zebra", saved_text()
+        machine.send_chars("Y")
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "Y", saved_text()
+
+    with subtest("a long multi-line result shows its head in the window and commits in full"):
+        clear_document()
+        machine.send_chars("Quartz zebra")
+        select_back(12)
+        set_llm("long")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500, "f9")
+        wait_log("1 candidate(s)", c, "long rewrite shown", 900)
+        machine.sleep(1)
+        machine.screenshot("rewrite-long")
+        screen = machine.get_screen_text()
+        machine.log(f"screen text: {screen!r}")
+        assert "ZQTAIL" not in screen, screen
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.startswith("ZQLONG 0123456789 ") and text.rstrip().endswith("\nZQTAIL"), text
+
+    with subtest("the mock got the selection and the instruction, and the journal holds neither"):
+        sent = [json.loads(line) for line in mock_requests().splitlines()]
+        models = {
+            "<instruction>" in b["messages"][-1]["content"]: set() for b in sent
+        }
+        for b in sent:
+            models["<instruction>" in b["messages"][-1]["content"]].add(b["model"])
+        machine.log(f"models by rewrite: {models}")
+        assert models == {True: {"mock-rewrite"}, False: {"mock"}}, models
+        j = journal()
+        for secret in ["Quartz", "zebra", "fellow", "ZQREWRITE", "ZQLONG", "ZQTAIL", "keep me"]:
+            assert secret not in j, secret
 
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:

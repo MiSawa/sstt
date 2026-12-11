@@ -33,6 +33,9 @@
 
         [llm.candidates.extra_body]
         temperature = 0
+
+        [llm.rewrite]
+        model = "mock-rewrite"
       '';
     in
     {
