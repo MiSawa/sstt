@@ -440,6 +440,39 @@ try:
         machine.send_key("ret")
         machine.sleep(1)
 
+    with subtest("a forged Candidates from another process is ignored"):
+        clear_document()
+        set_llm("error")
+        forge = (
+            "for id in $(seq 1 300); do"
+            " dbus-send --session --type=signal /dev/sstt/Daemon1"
+            " dev.sstt.Daemon1.Candidates uint64:$id array:string:FORGED; done"
+        )
+        machine.succeed("cat > /tmp/forge.sh <<'EOF'\n" + forge + "\nEOF")
+        machine.succeed("pkill -STOP -f 'speech worker'")
+        n = count("文字起こし中")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1000)
+        wait_log("aux: 文字起こし中…", n, "transcribing")
+        machine.succeed(as_alice("sh /tmp/forge.sh"))
+        machine.sleep(2)
+        assert count("1 candidate(s)") == c, "a forged candidate was accepted"
+        assert "FORGED" not in machine.get_screen_text()
+        machine.succeed("pkill -CONT -f 'speech worker'")
+        wait_log("1 candidate(s)", c, "genuine candidate shown", 900)
+        added = count("candidate added")
+        machine.succeed(as_alice("sh /tmp/forge.sh"))
+        machine.sleep(2)
+        assert count("candidate added") == added, "a forged candidate was appended"
+        screen = machine.get_screen_text()
+        assert "fellow" in screen and "FORGED" not in screen, screen
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "FORGED" not in text, text
+
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:
     machine.screenshot("failure")

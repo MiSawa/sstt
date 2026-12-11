@@ -5,6 +5,7 @@
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/dbus/bus.h>
 #include <fcitx-utils/dbus/message.h>
+#include <fcitx-utils/dbus/servicewatcher.h>
 #include <fcitx-utils/dbus/variant.h>
 #include <fcitx-utils/eventloopinterface.h>
 #include <fcitx-utils/i18n.h>
@@ -208,9 +209,17 @@ public:
               static_cast<fcitx::InputContextEvent &>(event).inputContext());
         }));
 
+    watcher_ = std::make_unique<fcitx::dbus::ServiceWatcher>(*bus_);
+    ownerWatch_ = watcher_->watchService(
+        kService, [this](const std::string &, const std::string &,
+                         const std::string &owner) { onOwner(owner); });
+
     candidatesMatch_ = bus_->addMatch(
         fcitx::dbus::MatchRule("", kPath, kInterface, "Candidates"),
         [this](fcitx::dbus::Message &msg) {
+          if (!fromDaemon(msg)) {
+            return true;
+          }
           uint64_t session = 0;
           std::vector<std::string> candidates;
           msg >> session >> candidates;
@@ -220,6 +229,9 @@ public:
     loadingMatch_ =
         bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Loading"),
                        [this](fcitx::dbus::Message &msg) {
+                         if (!fromDaemon(msg)) {
+                           return true;
+                         }
                          uint64_t session = 0;
                          bool loading = false;
                          msg >> session >> loading;
@@ -229,6 +241,9 @@ public:
     transcribingMatch_ = bus_->addMatch(
         fcitx::dbus::MatchRule("", kPath, kInterface, "Transcribing"),
         [this](fcitx::dbus::Message &msg) {
+          if (!fromDaemon(msg)) {
+            return true;
+          }
           uint64_t session = 0;
           msg >> session;
           onTranscribing(session);
@@ -237,6 +252,9 @@ public:
     failedMatch_ =
         bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Failed"),
                        [this](fcitx::dbus::Message &msg) {
+                         if (!fromDaemon(msg)) {
+                           return true;
+                         }
                          uint64_t session = 0;
                          std::string message;
                          msg >> session >> message;
@@ -275,6 +293,19 @@ public:
   }
 
 private:
+  bool fromDaemon(const fcitx::dbus::Message &msg) const {
+    return !daemonOwner_.empty() && msg.sender() == daemonOwner_;
+  }
+
+  void onOwner(const std::string &owner) {
+    daemonOwner_ = owner;
+    if (owner.empty()) {
+      if (auto *session = active()) {
+        onFailed(session->id, "デーモンに接続できません");
+      }
+    }
+  }
+
   void logConfig() const {
     SSTT_LOG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
                << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey);
@@ -616,6 +647,9 @@ private:
   uint64_t nextSession_ = 1;
   std::optional<Hold> held_;
   fcitx::SsttConfig config_;
+  std::string daemonOwner_;
+  std::unique_ptr<fcitx::dbus::ServiceWatcher> watcher_;
+  std::unique_ptr<fcitx::dbus::ServiceWatcherEntry> ownerWatch_;
   fcitx::TrackableObjectReference<fcitx::InputContext> surroundingUpdated_;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, transcribingMatch_, startSlot_, stopSlot_;
