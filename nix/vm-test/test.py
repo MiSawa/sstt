@@ -93,7 +93,11 @@ def set_mode(mode):
     set_option("Mode", mode, f"config: mode={mode}")
     conf = machine.succeed("cat /home/alice/.config/fcitx5/conf/sstt.conf")
     machine.log(f"sstt.conf: {conf!r}")
-    assert ("\nMode=Toggle" in "\n" + conf) == (mode == "Toggle"), conf
+    assert (f"\nMode={mode}" in "\n" + conf) == (mode != "PushToTalk"), conf
+
+
+def set_tap_milliseconds(ms):
+    set_option("TapMilliseconds", str(ms), f"tap_ms={ms}")
 
 
 def titles():
@@ -800,6 +804,68 @@ try:
         machine.sleep(1)
         save()
         assert saved_text().count("fellow Americans") == 1, saved_text()
+
+    with subtest("TapOrHold: a short tap keeps recording and the next tap stops it"):
+        clear_document()
+        set_mode("TapOrHold")
+        set_tap_milliseconds(500)
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        t = count("aux: 文字起こし中…")
+        c = count("1 candidate(s)")
+        hold_f8(100)
+        wait_log("aux: 録音中…", n, "recording")
+        machine.sleep(3)
+        assert count("aux: 文字起こし中…") == t
+        hold_f8(100)
+        wait_log("aux: 文字起こし中…", t, "transcribing")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        assert "fellow Americans" in saved_text(), saved_text()
+
+    with subtest("TapOrHold: a long hold stops at the release"):
+        clear_document()
+        n = count("aux: 録音中…")
+        t = count("aux: 文字起こし中…")
+        c = count("1 candidate(s)")
+        hold_f8(2500)
+        wait_log("aux: 録音中…", n, "recording")
+        wait_log("aux: 文字起こし中…", t, "transcribing after the release")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        assert "fellow Americans" in saved_text(), saved_text()
+
+    with subtest("TapOrHold: holding F8 past the daemon limit chains nothing"):
+        clear_document()
+        n = count("aux: 録音中…")
+        c = count("1 candidate(s)")
+        key_event("f8", True)
+        wait_log("aux: 録音中…", n, "recording")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.sleep(4)
+        assert count("aux: 録音中…") == n + 1
+        key_event("f8", False)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        assert saved_text().count("fellow Americans") == 1, saved_text()
+
+    with subtest("PushToTalk: the same short tap stops the recording"):
+        set_mode("PushToTalk")
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        n = count("aux: 録音中…")
+        t = count("aux: 文字起こし中…")
+        hold_f8(100)
+        wait_log("aux: 録音中…", n, "recording")
+        wait_log("aux: 文字起こし中…", t, "transcribing right after the tap")
+        machine.sleep(1)
+        machine.send_key("esc")
+        machine.sleep(5)
+        clear_document()
 
     with subtest("a selection in another app is not taken as this app's selection"):
         clear_document()

@@ -35,7 +35,7 @@
 
 namespace fcitx {
 
-FCITX_CONFIG_ENUM(HotkeyMode, PushToTalk, Toggle);
+FCITX_CONFIG_ENUM(HotkeyMode, PushToTalk, Toggle, TapOrHold);
 
 FCITX_CONFIGURATION(
     SsttConfig,
@@ -54,7 +54,11 @@ FCITX_CONFIGURATION(
     Option<bool> rewriteOnSelection{
         this, "RewriteOnSelection",
         _("Rewrite when the hotkey is pressed over a selection"), true};
-    Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::PushToTalk};);
+    Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::PushToTalk};
+    Option<int, IntConstrain> tapMilliseconds{
+        this, "TapMilliseconds",
+        _("Release within this time to keep recording (TapOrHold)"), 300,
+        IntConstrain(50, 2000)};);
 
 } // namespace fcitx
 
@@ -95,7 +99,9 @@ struct Session {
   uint64_t id;
   Kind kind;
 };
-struct Recording : Session {};
+struct Recording : Session {
+  bool latched;
+};
 struct Transcribing : Session {};
 struct Choosing : Session {
   std::vector<std::string> candidates;
@@ -131,10 +137,12 @@ struct Hold {
   int code;
   fcitx::KeySym sym;
   fcitx::KeyStates modifiers;
+  uint64_t pressedAt;
 };
 
 Hold holdOf(const fcitx::Key &key) {
-  return {key.code(), key.sym(), key.states() & kModifierStates};
+  return {key.code(), key.sym(), key.states() & kModifierStates,
+          fcitx::now(CLOCK_MONOTONIC)};
 }
 
 bool sameKey(const Hold &hold, const fcitx::Key &key) {
@@ -146,14 +154,15 @@ bool releases(const Hold &hold, const fcitx::Key &key) {
          (fcitx::Key::keySymToStates(key.sym()) & hold.modifiers);
 }
 
-bool stopsRecording(HotkeyMode mode, bool freshHotkeyPress, bool releasedHold) {
-  switch (mode) {
-  case HotkeyMode::PushToTalk:
-    return releasedHold;
-  case HotkeyMode::Toggle:
-    return freshHotkeyPress;
-  }
-  return false;
+bool latchedFromStart(HotkeyMode mode) { return mode == HotkeyMode::Toggle; }
+
+bool latchesOnRelease(HotkeyMode mode, const Hold &hold, uint64_t tapUsec) {
+  return mode == HotkeyMode::TapOrHold &&
+         fcitx::now(CLOCK_MONOTONIC) - hold.pressedAt < tapUsec;
+}
+
+bool stopsRecording(bool latched, bool freshHotkeyPress, bool releasedHold) {
+  return latched ? freshHotkeyPress : releasedHold;
 }
 
 std::string charSlice(const std::string &text, size_t from, size_t to) {
@@ -390,6 +399,7 @@ private:
 
   void logConfig() const {
     SSTT_LOG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
+               << " tap_ms=" << *config_.tapMilliseconds
                << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey)
                << " rewrite_hotkey="
                << fcitx::Key::keyListToString(*config_.rewriteHotkey)
@@ -419,7 +429,8 @@ private:
         rewriteKey || (press && key.checkKeyList(*config_.hotkey));
     const bool repeat = press && held_ && sameKey(*held_, key);
     const bool fresh = hotkey && !held_;
-    const bool released = !press && held_ && releases(*held_, key);
+    const auto pressed = held_;
+    const bool released = !press && pressed && releases(*pressed, key);
     if (released) {
       held_.reset();
     }
@@ -459,10 +470,15 @@ private:
     if (fresh) {
       held_ = holdOf(key);
     }
-    if (std::holds_alternative<Recording>(state_) &&
-        stopsRecording(*config_.mode, fresh, released)) {
-      stopRecording();
-      return;
+    if (auto *recording = std::get_if<Recording>(&state_)) {
+      if (released && !recording->latched &&
+          latchesOnRelease(*config_.mode, *pressed, tapUsec())) {
+        recording->latched = true;
+      }
+      if (stopsRecording(recording->latched, fresh, released)) {
+        stopRecording();
+        return;
+      }
     }
     if (!press) {
       return;
@@ -517,6 +533,10 @@ private:
     if (choosing && choosing->ic.get() == ic) {
       cancel();
     }
+  }
+
+  uint64_t tapUsec() const {
+    return static_cast<uint64_t>(*config_.tapMilliseconds) * 1000;
   }
 
   void onSurrounding(fcitx::InputContext *ic) {
@@ -579,7 +599,8 @@ private:
                    << ": the selection touches an end of the surrounding text";
       }
     }
-    state_ = Recording{{ic->watch(), id, kind}};
+    state_ =
+        Recording{{ic->watch(), id, kind}, latchedFromStart(*config_.mode)};
     showAux(ic, "録音中…");
     auto start = call("Start", id);
     auto context = contextOf(ic);
