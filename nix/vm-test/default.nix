@@ -24,6 +24,7 @@
     {
       checks.vm-text-editor = pkgs.testers.runNixOSTest {
         name = "sstt-vm-text-editor";
+        enableOCR = true;
         nodes.machine =
           { pkgs, ... }:
           {
@@ -40,6 +41,14 @@
               user = "alice";
             };
             services.desktopManager.gnome.enable = true;
+            programs.dconf.profiles.user.databases = [
+              {
+                settings = {
+                  "org/gnome/desktop/session".idle-delay = pkgs.lib.gvariant.mkUint32 0;
+                  "org/gnome/desktop/screensaver".lock-enabled = false;
+                };
+              }
+            ];
 
             i18n.inputMethod = {
               enable = true;

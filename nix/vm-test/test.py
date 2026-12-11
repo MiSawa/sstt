@@ -105,10 +105,15 @@ try:
     machine.sleep(5)
     machine.screenshot("editor")
 
-    with subtest("hold F8, speak, pick the candidate"):
+    with subtest("hold F8, speak, see the candidate inline, confirm it"):
         c = count("1 candidate(s)")
         dictate(jfk, 1500)
-        wait_log("1 candidate(s)", c, "candidate list shown", 900)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.sleep(1)
+        machine.screenshot("inline")
+        screen = machine.get_screen_text()
+        machine.log(f"screen text: {screen!r}")
+        assert "fellow" in screen, screen
         machine.send_key("1")
         machine.sleep(1)
         machine.screenshot("committed")
@@ -168,6 +173,36 @@ try:
         machine.sleep(1)
         save()
         assert saved_text().strip() == "1", saved_text()
+
+    with subtest("the inline candidate is not committed when focus leaves"):
+        clear_document()
+        c = count("1 candidate(s)")
+        idle = count("-> Idle")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        shell_eval("Main.overview.show()")
+        wait_log("-> Idle", idle, "daemon back to Idle", 60)
+        retry(focus_editor, 60)
+        machine.sleep(2)
+        screen = machine.get_screen_text()
+        assert "fellow" not in screen, screen
+        save()
+        assert saved_text() == "", saved_text()
+
+    with subtest("Esc on an inline candidate over a selection loses the selection"):
+        clear_document()
+        machine.send_chars("keep")
+        save()
+        assert saved_text().strip() == "keep", saved_text()
+        machine.send_key("ctrl-a")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        machine.screenshot("inline-over-selection")
+        machine.send_key("esc")
+        machine.sleep(1)
+        save()
+        assert saved_text() == "", saved_text()
 
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:

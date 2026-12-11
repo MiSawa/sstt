@@ -9,7 +9,6 @@
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
 #include <fcitx/addonmanager.h>
-#include <fcitx/candidatelist.h>
 #include <fcitx/event.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
@@ -70,19 +69,6 @@ bool isSym(const fcitx::Key &key, std::initializer_list<uint32_t> syms) {
 
 } // namespace
 
-class Sstt;
-
-class Candidate : public fcitx::CandidateWord {
-public:
-  Candidate(Sstt *owner, size_t index, const std::string &text)
-      : fcitx::CandidateWord(fcitx::Text(text)), owner_(owner), index_(index) {}
-  void select(fcitx::InputContext *ic) const override;
-
-private:
-  Sstt *owner_;
-  size_t index_;
-};
-
 class Sstt : public fcitx::AddonInstance {
 public:
   explicit Sstt(fcitx::Instance *instance) : instance_(instance) {
@@ -108,6 +94,12 @@ public:
                 static_cast<fcitx::InputContextEvent &>(event).inputContext());
           }));
     }
+    handlers_.emplace_back(instance_->watchEvent(
+        EventType::InputContextReset, fcitx::EventWatcherPhase::PreInputMethod,
+        [this](fcitx::Event &event) {
+          onReset(
+              static_cast<fcitx::InputContextEvent &>(event).inputContext());
+        }));
 
     candidatesMatch_ = bus_->addMatch(
         fcitx::dbus::MatchRule("", kPath, kInterface, "Candidates"),
@@ -130,20 +122,17 @@ public:
     SSTT_LOG() << "sstt ready: hold F8 to dictate";
   }
 
-  void choose(size_t index) {
-    auto *choosing = std::get_if<Choosing>(&state_);
-    if (!choosing || index >= choosing->candidates.size()) {
-      return;
-    }
-    auto *ic = choosing->ic.get();
-    const auto text = choosing->candidates[index];
+private:
+  void confirm() {
+    auto &choosing = std::get<Choosing>(state_);
+    auto *ic = choosing.ic.get();
+    const auto text = choosing.candidates.front();
     finish(ic);
     if (ic && ic->hasFocus()) {
       ic->commitString(text);
     }
   }
 
-private:
   Session *active() {
     return std::visit(
         [](auto &s) -> Session * {
@@ -202,7 +191,7 @@ private:
     } else if (std::holds_alternative<Choosing>(state_) &&
                isSym(key, {FcitxKey_1, FcitxKey_KP_1, FcitxKey_Return,
                            FcitxKey_KP_Enter, FcitxKey_space})) {
-      choose(0);
+      confirm();
     }
   }
 
@@ -210,6 +199,13 @@ private:
     hotkeyDown_ = false;
     auto *session = active();
     if (session && (session->ic.get() == ic || session->ic.get() == nullptr)) {
+      cancel();
+    }
+  }
+
+  void onReset(fcitx::InputContext *ic) {
+    auto *choosing = std::get_if<Choosing>(&state_);
+    if (choosing && choosing->ic.get() == ic) {
       cancel();
     }
   }
@@ -287,12 +283,13 @@ private:
     }
     SSTT_LOG() << "session " << session << ": " << candidates.size()
                << " candidate(s)";
-    auto list = std::make_unique<fcitx::CommonCandidateList>();
-    for (size_t i = 0; i < candidates.size(); ++i) {
-      list->append<Candidate>(this, i, candidates[i]);
-    }
+    fcitx::Text preedit;
+    preedit.append(candidates.front(), {fcitx::TextFormatFlag::Underline,
+                                        fcitx::TextFormatFlag::DontCommit});
+    preedit.setCursor(static_cast<int>(candidates.front().size()));
     ic->inputPanel().reset();
-    ic->inputPanel().setCandidateList(std::move(list));
+    ic->inputPanel().setClientPreedit(preedit);
+    ic->updatePreedit();
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     state_ = Choosing{{transcribing->ic, session}, std::move(candidates)};
   }
@@ -315,6 +312,7 @@ private:
     state_ = Idle{};
     if (ic) {
       ic->inputPanel().reset();
+      ic->updatePreedit();
       ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
   }
@@ -351,8 +349,6 @@ private:
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;
 };
-
-void Candidate::select(fcitx::InputContext *) const { owner_->choose(index_); }
 
 class SsttFactory : public fcitx::AddonFactory {
 public:
