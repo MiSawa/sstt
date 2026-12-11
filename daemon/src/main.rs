@@ -35,7 +35,7 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = config::load(&cli.config.unwrap_or_else(config::default_path))?;
-    let transcriber = stt::Transcriber::new(config.stt).await?;
+    let transcriber = stt::Transcriber::new(config.stt)?;
     match cli.command {
         Command::Run { wav } => {
             let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);
@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
         }
         Command::Transcribe { wav } => {
             let samples = audio::read_wav_16k(&wav)?;
-            let text = transcriber.transcribe(&samples).await;
+            let text = transcriber.transcribe(1, samples).await;
             transcriber.shutdown().await;
             println!("{}", text?);
             Ok(())

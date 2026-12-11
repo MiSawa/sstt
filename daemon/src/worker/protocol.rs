@@ -120,6 +120,9 @@ enum Request<'a> {
         #[serde(flatten)]
         options: &'a Map<String, Value>,
     },
+    Cancel {
+        id: &'a str,
+    },
 }
 
 fn line(request: &Request) -> String {
@@ -154,6 +157,10 @@ pub fn transcribe_lines(id: &str, samples: &[f32], options: &Map<String, Value>)
         options,
     }));
     lines
+}
+
+pub fn cancel_line(id: &str) -> String {
+    line(&Request::Cancel { id })
 }
 
 #[cfg(test)]
@@ -269,5 +276,10 @@ mod tests {
         let pcm = STANDARD.decode(pcm_base64(&[2.0, -2.0])).unwrap();
         assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 32767);
         assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -32767);
+    }
+
+    #[test]
+    fn cancel_has_only_type_and_id() {
+        assert_eq!(cancel_line("r1"), "{\"type\":\"cancel\",\"id\":\"r1\"}\n");
     }
 }

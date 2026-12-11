@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::{
     audio::encode_wav,
     config::{Http, Stt},
-    worker::Worker,
+    worker::{Handle, Job, Policy},
 };
 
 #[derive(Deserialize)]
@@ -96,29 +96,37 @@ impl HttpClient {
 
 pub enum Transcriber {
     Http(HttpClient),
-    Worker(Box<tokio::sync::Mutex<Worker>>),
+    Worker(Handle),
 }
 
 impl Transcriber {
-    pub async fn new(config: Stt) -> Result<Self> {
+    pub fn new(config: Stt) -> Result<Self> {
         Ok(match config {
             Stt::Http(http) => Self::Http(HttpClient::new(http)?),
-            Stt::Worker(worker) => Self::Worker(Box::new(tokio::sync::Mutex::new(
-                Worker::start(&worker).await?,
-            ))),
+            Stt::Worker(worker) => {
+                let handle = Handle::start(worker, Policy { idle: None })?;
+                handle.want();
+                Self::Worker(handle)
+            }
         })
     }
 
-    pub async fn transcribe(&self, samples: &[f32]) -> Result<String> {
+    pub async fn transcribe(&self, job: Job, samples: Vec<f32>) -> Result<String> {
         match self {
-            Self::Http(client) => client.transcribe(encode_wav(samples)?).await,
-            Self::Worker(worker) => Ok(join_lines(&worker.lock().await.transcribe(samples).await?)),
+            Self::Http(client) => client.transcribe(encode_wav(&samples)?).await,
+            Self::Worker(worker) => Ok(join_lines(&worker.transcribe(job, samples).await?)),
         }
     }
 
-    pub async fn shutdown(self) {
+    pub fn abort(&self, job: Job) {
         if let Self::Worker(worker) = self {
-            worker.into_inner().shutdown().await;
+            worker.abort(job);
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Self::Worker(worker) = self {
+            worker.shutdown().await;
         }
     }
 }

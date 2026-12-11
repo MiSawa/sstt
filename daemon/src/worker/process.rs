@@ -1,14 +1,25 @@
-use std::{path::Path, process::Stdio};
-
-use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Map, Value};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    process::Stdio,
+    time::Duration,
 };
 
-use super::protocol::{self, Message, ModelInfo};
+use anyhow::{Context, Result, anyhow, bail};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
+
+use super::{
+    lifecycle::{self, Action, Event, Job, Policy, State, Timer},
+    protocol::{self, Message},
+};
 use crate::config;
+
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub fn check_model_file(path: &Path) -> Result<()> {
     let is_gguf = path
@@ -26,117 +37,382 @@ pub fn check_model_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn spawn(config: &config::Worker) -> Result<Child> {
-    check_model_file(&config.model)?;
-    let mut command = Command::new(&config.command);
-    command
-        .arg("worker")
-        .arg(&config.model)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
-    // SAFETY: the closure calls prctl, which is async-signal-safe, between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+type Outcome = Result<String, String>;
+
+enum Order {
+    Want,
+    Submit {
+        job: Job,
+        samples: Vec<f32>,
+        reply: oneshot::Sender<Outcome>,
+    },
+    Abort(Job),
+    Shutdown(oneshot::Sender<()>),
+}
+
+pub struct Handle {
+    commands: mpsc::UnboundedSender<Order>,
+}
+
+impl Handle {
+    pub fn start(config: config::Worker, policy: Policy) -> Result<Self> {
+        check_model_file(&config.model)?;
+        let (commands, inbox) = mpsc::unbounded_channel();
+        tokio::spawn(Supervisor::new(config, policy).run(inbox));
+        Ok(Self { commands })
     }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("start {} worker", config.command))?;
-    let stderr = child.stderr.take().expect("stderr is piped");
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            eprintln!("sstt-daemon: worker: {line}");
+
+    pub fn want(&self) {
+        let _ = self.commands.send(Order::Want);
+    }
+
+    pub async fn transcribe(&self, job: Job, samples: Vec<f32>) -> Result<String> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Order::Submit {
+                job,
+                samples,
+                reply,
+            })
+            .map_err(|_| anyhow!("the worker supervisor has stopped"))?;
+        answer
+            .await
+            .map_err(|_| anyhow!("the worker supervisor has stopped"))?
+            .map_err(|message| anyhow!(message))
+    }
+
+    pub fn abort(&self, job: Job) {
+        let _ = self.commands.send(Order::Abort(job));
+    }
+
+    pub async fn shutdown(&self) {
+        let (ack, done) = oneshot::channel();
+        if self.commands.send(Order::Shutdown(ack)).is_ok() {
+            let _ = done.await;
         }
-    });
-    Ok(child)
+    }
 }
 
-pub struct Worker {
+struct Process {
     child: Child,
-    stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
-    options: Map<String, Value>,
-    next_id: u64,
+    stdin: Option<ChildStdin>,
 }
 
-impl Worker {
-    pub async fn start(config: &config::Worker) -> Result<Self> {
-        let mut child = spawn(config)?;
+impl Process {
+    fn kill(mut self) {
+        kill_group(&self.child);
+        let _ = self.child.start_kill();
+    }
+
+    async fn stop(mut self) {
+        drop(self.stdin.take());
+        if tokio::time::timeout(STOP_GRACE, self.child.wait())
+            .await
+            .is_err()
+        {
+            eprintln!("sstt-daemon: the worker did not exit after its stdin closed; killing it");
+            kill_group(&self.child);
+            let _ = self.child.kill().await;
+        }
+    }
+}
+
+fn kill_group(child: &Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: kill(2) with a negative pid signals the process group of the worker, which it leads.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+struct Entry {
+    samples: Option<Vec<f32>>,
+    reply: oneshot::Sender<Outcome>,
+}
+
+struct Supervisor {
+    config: config::Worker,
+    policy: Policy,
+    state: State,
+    process: Option<Process>,
+    generation: u64,
+    jobs: HashMap<Job, Entry>,
+    deadlines: HashMap<Timer, Instant>,
+    queue: VecDeque<Event>,
+    from_process: mpsc::UnboundedSender<(u64, Event)>,
+    process_events: Option<mpsc::UnboundedReceiver<(u64, Event)>>,
+}
+
+fn request_id(job: Job) -> String {
+    format!("j{job}")
+}
+
+fn job_of(id: &str) -> Option<Job> {
+    id.strip_prefix('j')?.parse().ok()
+}
+
+impl Supervisor {
+    fn new(config: config::Worker, policy: Policy) -> Self {
+        let (from_process, process_events) = mpsc::unbounded_channel();
+        Self {
+            config,
+            policy,
+            state: State::Stopped,
+            process: None,
+            generation: 0,
+            jobs: HashMap::new(),
+            deadlines: HashMap::new(),
+            queue: VecDeque::new(),
+            from_process,
+            process_events: Some(process_events),
+        }
+    }
+
+    async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Order>) {
+        let mut process_events = self.process_events.take().expect("taken once");
+        let mut shutdown_ack = None;
+        loop {
+            let event = if let Some(event) = self.queue.pop_front() {
+                event
+            } else {
+                let deadline = self
+                    .deadlines
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(timer, at)| (*timer, *at));
+                let timer = async {
+                    match deadline {
+                        Some((timer, at)) => {
+                            tokio::time::sleep_until(at).await;
+                            timer
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    command = inbox.recv() => match command {
+                        Some(Order::Want) => Event::Want,
+                        Some(Order::Submit { job, samples, reply }) => {
+                            self.jobs.insert(job, Entry { samples: Some(samples), reply });
+                            Event::Submit(job)
+                        }
+                        Some(Order::Abort(job)) => Event::Abort(job),
+                        Some(Order::Shutdown(ack)) => {
+                            shutdown_ack = Some(ack);
+                            Event::Shutdown
+                        }
+                        None => Event::Shutdown,
+                    },
+                    Some((generation, event)) = process_events.recv() => {
+                        if generation != self.generation {
+                            continue;
+                        }
+                        event
+                    }
+                    timer = timer => {
+                        self.deadlines.remove(&timer);
+                        Event::Timer(timer)
+                    }
+                }
+            };
+            if let Event::Ready { model, .. } = &event {
+                let skipped = protocol::accepted_options(&self.config.options, model).skipped;
+                if !skipped.is_empty() {
+                    eprintln!(
+                        "sstt-daemon: the model {:?} does not take the options {skipped:?}; they are not sent",
+                        model.name
+                    );
+                }
+            }
+            let stopping = event == Event::Shutdown;
+            let state = std::mem::replace(&mut self.state, State::Stopped);
+            let (next, actions) = lifecycle::step(state, event, &self.policy);
+            if next != self.state {
+                eprintln!("sstt-daemon: worker {}", name(&next));
+            }
+            self.state = next;
+            for action in actions {
+                self.perform(action).await;
+            }
+            if stopping {
+                if let Some(ack) = shutdown_ack {
+                    let _ = ack.send(());
+                }
+                return;
+            }
+        }
+    }
+
+    async fn perform(&mut self, action: Action) {
+        match action {
+            Action::Spawn => match self.spawn() {
+                Ok(process) => self.process = Some(process),
+                Err(e) => self.queue.push_back(Event::Fatal(format!("{e:#}"))),
+            },
+            Action::Kill => {
+                if let Some(process) = self.process.take() {
+                    process.kill();
+                }
+                self.generation += 1;
+            }
+            Action::Stop => {
+                if let Some(process) = self.process.take() {
+                    process.stop().await;
+                }
+                self.generation += 1;
+            }
+            Action::Send(job) => {
+                if let Err(e) = self.send(job).await {
+                    eprintln!("sstt-daemon: writing to the worker failed: {e:#}");
+                    self.queue.push_back(Event::Exited);
+                }
+            }
+            Action::SendCancel(job) => {
+                let line = protocol::cancel_line(&request_id(job));
+                if let Err(e) = self.write(&[line]).await {
+                    eprintln!("sstt-daemon: writing to the worker failed: {e:#}");
+                    self.queue.push_back(Event::Exited);
+                }
+            }
+            Action::Reply { job, outcome } => {
+                if let Some(entry) = self.jobs.remove(&job) {
+                    let _ = entry.reply.send(outcome);
+                }
+            }
+            Action::Arm(timer, delay) => {
+                self.deadlines.insert(timer, Instant::now() + delay);
+            }
+            Action::Disarm(timer) => {
+                self.deadlines.remove(&timer);
+            }
+        }
+    }
+
+    async fn send(&mut self, job: Job) -> Result<()> {
+        let samples = self
+            .jobs
+            .get_mut(&job)
+            .and_then(|entry| entry.samples.take())
+            .ok_or_else(|| anyhow!("job {job} has no audio"))?;
+        let State::Busy { model, .. } = &self.state else {
+            bail!("no model is ready");
+        };
+        let options = protocol::accepted_options(&self.config.options, model);
+        let lines = protocol::transcribe_lines(&request_id(job), &samples, &options.accepted);
+        self.write(&lines).await
+    }
+
+    async fn write(&mut self, lines: &[String]) -> Result<()> {
+        let stdin = self
+            .process
+            .as_mut()
+            .and_then(|p| p.stdin.as_mut())
+            .ok_or_else(|| anyhow!("no worker is running"))?;
+        for line in lines {
+            stdin.write_all(line.as_bytes()).await?;
+        }
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    fn spawn(&mut self) -> Result<Process> {
+        check_model_file(&self.config.model)?;
+        self.generation += 1;
+        let generation = self.generation;
+        let mut command = Command::new(&self.config.command);
+        command
+            .arg("worker")
+            .arg(&self.config.model)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        // SAFETY: the closure calls prctl, which is async-signal-safe, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("start {} worker", self.config.command))?;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
-        let mut lines = BufReader::new(stdout).lines();
-        let model = read_ready(&mut lines).await?;
-        let options = protocol::accepted_options(&config.options, &model);
-        if !options.skipped.is_empty() {
-            eprintln!(
-                "sstt-daemon: the model {:?} does not take the options {:?}; they are not sent",
-                model.name, options.skipped
-            );
-        }
-        Ok(Self {
-            child,
-            stdin,
-            lines,
-            options: options.accepted,
-            next_id: 0,
-        })
-    }
-
-    pub async fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
-        self.next_id += 1;
-        let id = format!("r{}", self.next_id);
-        for line in protocol::transcribe_lines(&id, samples, &self.options) {
-            self.stdin.write_all(line.as_bytes()).await?;
-        }
-        self.stdin.flush().await?;
-        loop {
-            let line = self
-                .lines
-                .next_line()
-                .await?
-                .ok_or_else(|| anyhow!("the worker exited"))?;
-            match protocol::parse_message(&line)? {
-                Message::End { id: end, text } if end == id => return Ok(text),
-                Message::Cancelled { id: end } if end == id => bail!("the worker cancelled"),
-                Message::Error {
-                    id: Some(error_id),
-                    error,
-                } if error_id == id => {
-                    bail!("the worker refused the audio: {error}")
-                }
-                Message::Error { id: None, error } => bail!("the worker reported {error}"),
-                _ => {}
+        let stderr = child.stderr.take().expect("stderr is piped");
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("sstt-daemon: worker: {line}");
             }
-        }
-    }
-
-    pub async fn shutdown(mut self) {
-        drop(self.stdin);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
+        });
+        let events = self.from_process.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                let event = match lines.next_line().await {
+                    Ok(Some(line)) => match protocol::parse_message(&line) {
+                        Ok(message) => match event_of(message) {
+                            Some(event) => event,
+                            None => continue,
+                        },
+                        Err(e) => {
+                            eprintln!("sstt-daemon: {e:#}");
+                            Event::Exited
+                        }
+                    },
+                    _ => Event::Exited,
+                };
+                let last = event == Event::Exited;
+                if events.send((generation, event)).is_err() || last {
+                    return;
+                }
+            }
+        });
+        Ok(Process {
+            child,
+            stdin: Some(stdin),
+        })
     }
 }
 
-async fn read_ready(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<ModelInfo> {
-    loop {
-        let line = lines
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow!("the worker exited before it said ready"))?;
-        match protocol::parse_message(&line)? {
-            Message::Ready { protocol, model } => {
-                protocol::check_ready(protocol, &model)?;
-                return Ok(model);
-            }
-            Message::Fatal { error } => bail!("the worker could not start: {error}"),
-            _ => {}
+fn event_of(message: Message) -> Option<Event> {
+    Some(match message {
+        Message::Ready { protocol, model } => Event::Ready { protocol, model },
+        Message::Fatal { error } => Event::Fatal(format!("the worker could not start: {error}")),
+        Message::End { id, text } => Event::Finished {
+            job: job_of(&id)?,
+            outcome: Ok(text),
+        },
+        Message::Cancelled { id } => Event::Finished {
+            job: job_of(&id)?,
+            outcome: Err("cancelled".into()),
+        },
+        Message::Error {
+            id: Some(id),
+            error,
+        } => Event::Finished {
+            job: job_of(&id)?,
+            outcome: Err(format!("the worker refused the audio: {error}")),
+        },
+        Message::Error { id: None, error } => {
+            eprintln!("sstt-daemon: the worker reported {error}");
+            Event::Exited
         }
+        Message::Progress { .. } | Message::Other => return None,
+    })
+}
+
+fn name(state: &State) -> &'static str {
+    match state {
+        State::Stopped => "stopped",
+        State::Starting { .. } => "starting",
+        State::Ready { .. } => "ready",
+        State::Busy { .. } => "busy",
+        State::Backoff { .. } => "backing off before a restart",
     }
 }

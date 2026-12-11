@@ -1,11 +1,16 @@
 use anyhow::Result;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc,
+    task::JoinHandle,
+};
 use zbus::{Connection, interface, message::Header};
 
 use crate::{
     audio::{Recorder, Source, has_speech},
     session::{Action, Event, Signal, State, step},
     stt::Transcriber,
+    worker::Job,
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
@@ -50,7 +55,18 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
     let mut capture: Option<Recorder> = None;
     let mut transcription: Option<JoinHandle<()>> = None;
 
-    while let Some(event) = inbox.recv().await {
+    let mut transcribing_id = None;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    loop {
+        let event = tokio::select! {
+            event = inbox.recv() => match event {
+                Some(event) => event,
+                None => break,
+            },
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+        };
         let (next, actions) = step(state.clone(), event);
         let id = match &next {
             State::Idle => 0,
@@ -76,13 +92,17 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
                     if let Some(task) = transcription.take() {
                         task.abort();
                     }
+                    if let Some(job) = transcribing_id.take() {
+                        transcriber.abort(job);
+                    }
                 }
                 Action::BeginTranscription => {
                     let recorder = capture.take();
+                    transcribing_id = Some(id);
                     let transcriber = transcriber.clone();
                     let events = events.clone();
                     transcription = Some(tokio::spawn(async move {
-                        let outcome = transcribe(recorder, &transcriber)
+                        let outcome = transcribe(id, recorder, &transcriber)
                             .await
                             .map_err(|e| format!("{e:#}"));
                         let _ = events.send(Event::Finished { id, outcome });
@@ -92,16 +112,23 @@ pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
             }
         }
     }
+    drop(transcription);
+    transcriber.shutdown().await;
+    eprintln!("sstt-daemon: stopped");
     Ok(())
 }
 
-async fn transcribe(recorder: Option<Recorder>, transcriber: &Transcriber) -> Result<Vec<String>> {
+async fn transcribe(
+    job: Job,
+    recorder: Option<Recorder>,
+    transcriber: &Transcriber,
+) -> Result<Vec<String>> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
     if !has_speech(&samples) {
         return Ok(vec![]);
     }
-    let text = transcriber.transcribe(&samples).await?;
+    let text = transcriber.transcribe(job, samples).await?;
     Ok(if text.is_empty() { vec![] } else { vec![text] })
 }
 
