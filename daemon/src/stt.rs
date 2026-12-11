@@ -2,7 +2,11 @@ use anyhow::{Context, Result, bail};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 
-use crate::config::Stt;
+use crate::{
+    audio::encode_wav,
+    config::{Http, Stt},
+    worker::Worker,
+};
 
 #[derive(Deserialize)]
 struct Response {
@@ -38,14 +42,14 @@ pub fn endpoint(base_url: &str) -> String {
     format!("{}/audio/transcriptions", base_url.trim_end_matches('/'))
 }
 
-pub struct Client {
+pub struct HttpClient {
     http: reqwest::Client,
-    config: Stt,
+    config: Http,
     api_key: Option<String>,
 }
 
-impl Client {
-    pub fn new(config: Stt) -> Result<Self> {
+impl HttpClient {
+    pub fn new(config: Http) -> Result<Self> {
         let api_key = config
             .api_key_file
             .as_ref()
@@ -87,6 +91,35 @@ impl Client {
             bail!("transcription failed with {status}: {body}");
         }
         parse_response(&body)
+    }
+}
+
+pub enum Transcriber {
+    Http(HttpClient),
+    Worker(Box<tokio::sync::Mutex<Worker>>),
+}
+
+impl Transcriber {
+    pub async fn new(config: Stt) -> Result<Self> {
+        Ok(match config {
+            Stt::Http(http) => Self::Http(HttpClient::new(http)?),
+            Stt::Worker(worker) => Self::Worker(Box::new(tokio::sync::Mutex::new(
+                Worker::start(&worker).await?,
+            ))),
+        })
+    }
+
+    pub async fn transcribe(&self, samples: &[f32]) -> Result<String> {
+        match self {
+            Self::Http(client) => client.transcribe(encode_wav(samples)?).await,
+            Self::Worker(worker) => Ok(join_lines(&worker.lock().await.transcribe(samples).await?)),
+        }
+    }
+
+    pub async fn shutdown(self) {
+        if let Self::Worker(worker) = self {
+            worker.into_inner().shutdown().await;
+        }
     }
 }
 

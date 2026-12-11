@@ -3,9 +3,9 @@ use tokio::{sync::mpsc, task::JoinHandle};
 use zbus::{Connection, interface, message::Header};
 
 use crate::{
-    audio::{Recorder, Source, encode_wav, has_speech},
+    audio::{Recorder, Source, has_speech},
     session::{Action, Event, Signal, State, step},
-    stt::Client,
+    stt::Transcriber,
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
@@ -31,7 +31,7 @@ impl Interface {
     }
 }
 
-pub async fn serve(source: Source, client: Client) -> Result<()> {
+pub async fn serve(source: Source, transcriber: Transcriber) -> Result<()> {
     let (events, mut inbox) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()
         .name(NAME)
@@ -45,7 +45,7 @@ pub async fn serve(source: Source, client: Client) -> Result<()> {
         .await?;
     eprintln!("sstt-daemon: serving {NAME} at {PATH}");
 
-    let client = std::sync::Arc::new(client);
+    let transcriber = std::sync::Arc::new(transcriber);
     let mut state = State::Idle;
     let mut capture: Option<Recorder> = None;
     let mut transcription: Option<JoinHandle<()>> = None;
@@ -79,10 +79,10 @@ pub async fn serve(source: Source, client: Client) -> Result<()> {
                 }
                 Action::BeginTranscription => {
                     let recorder = capture.take();
-                    let client = client.clone();
+                    let transcriber = transcriber.clone();
                     let events = events.clone();
                     transcription = Some(tokio::spawn(async move {
-                        let outcome = transcribe(recorder, &client)
+                        let outcome = transcribe(recorder, &transcriber)
                             .await
                             .map_err(|e| format!("{e:#}"));
                         let _ = events.send(Event::Finished { id, outcome });
@@ -95,13 +95,13 @@ pub async fn serve(source: Source, client: Client) -> Result<()> {
     Ok(())
 }
 
-async fn transcribe(recorder: Option<Recorder>, client: &Client) -> Result<Vec<String>> {
+async fn transcribe(recorder: Option<Recorder>, transcriber: &Transcriber) -> Result<Vec<String>> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
     if !has_speech(&samples) {
         return Ok(vec![]);
     }
-    let text = client.transcribe(encode_wav(&samples)?).await?;
+    let text = transcriber.transcribe(&samples).await?;
     Ok(if text.is_empty() { vec![] } else { vec![text] })
 }
 

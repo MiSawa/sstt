@@ -60,6 +60,27 @@
               '';
             }
             {
+              name = "daemon-worker";
+              help = "fetch speech.cpp model NAME, write $PRJ_ROOT/.data/worker.toml for it and run the daemon on that worker (extra arguments go to `run`, e.g. --wav FILE; `language` is sent when the model takes it, LANGUAGE=ja)";
+              command = ''
+                name="$1"; shift
+                model=$(SPEECH_MODEL_DIR="$PRJ_ROOT/.data/speech-models" speech pull "$name")
+                mkdir -p "$PRJ_ROOT/.data"
+                printf '[stt]\ntype = "worker"\nmodel = "%s"\n[stt.options]\nlanguage = "%s"\n' \
+                  "$model" "''${LANGUAGE:-auto}" > "$PRJ_ROOT/.data/worker.toml"
+                cargo run --manifest-path "$PRJ_ROOT/Cargo.toml" -p sstt-daemon -- --config "$PRJ_ROOT/.data/worker.toml" run "$@"
+              '';
+            }
+            {
+              name = "daemon-transcribe";
+              help = "transcribe a WAV file with the configured engine (`daemon-transcribe [--config FILE] FILE.wav`)";
+              command = ''
+                args=()
+                while [ "$#" -gt 1 ]; do args+=("$1"); shift; done
+                cargo run --manifest-path "$PRJ_ROOT/Cargo.toml" -p sstt-daemon -- "''${args[@]}" transcribe "$@"
+              '';
+            }
+            {
               name = "vm-test";
               help = "run the GNOME VM test with this user's KVM, which the nix build sandbox cannot use (output in $PRJ_ROOT/.data/vm-out)";
               command = ''

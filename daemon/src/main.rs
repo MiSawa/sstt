@@ -3,6 +3,7 @@ mod config;
 mod daemon;
 mod session;
 mod stt;
+mod worker;
 
 use std::path::PathBuf;
 
@@ -34,15 +35,17 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = config::load(&cli.config.unwrap_or_else(config::default_path))?;
-    let client = stt::Client::new(config.stt)?;
+    let transcriber = stt::Transcriber::new(config.stt).await?;
     match cli.command {
         Command::Run { wav } => {
             let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);
-            daemon::serve(source, client).await
+            daemon::serve(source, transcriber).await
         }
         Command::Transcribe { wav } => {
             let samples = audio::read_wav_16k(&wav)?;
-            println!("{}", client.transcribe(audio::encode_wav(&samples)?).await?);
+            let text = transcriber.transcribe(&samples).await;
+            transcriber.shutdown().await;
+            println!("{}", text?);
             Ok(())
         }
     }
