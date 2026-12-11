@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 UID = machine.succeed("id -u alice").strip()
@@ -94,8 +95,17 @@ def dictate(wav, hold_ms=1500):
     return n
 
 
+def set_llm(mode):
+    machine.succeed(f"echo {mode} > /tmp/mock-mode")
+
+
+def mock_requests():
+    return machine.succeed("cat /tmp/mock-requests.jsonl 2>/dev/null || true")
+
+
 try:
     machine.wait_for_unit("whisper-server.service")
+    machine.wait_for_unit("mock-llm.service")
     machine.wait_for_unit("display-manager.service")
     machine.wait_for_file(f"/run/user/{UID}/wayland-0")
     machine.wait_for_unit("default.target", "alice")
@@ -306,6 +316,111 @@ try:
         save()
         assert "fellow Americans" in saved_text(), saved_text()
         set_mode("PushToTalk")
+
+    with subtest("the refined candidate arrives second; Space then Enter commits it"):
+        clear_document()
+        set_llm("ok")
+        added = count("candidate added (total 2)")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
+        machine.sleep(1)
+        machine.screenshot("refined-inline")
+        screen = machine.get_screen_text()
+        machine.log(f"screen text: {screen!r}")
+        assert "fellow" in screen, screen
+        assert "REFINED" not in screen, screen
+        machine.send_key("spc")
+        machine.sleep(1)
+        machine.screenshot("refined-window")
+        screen = machine.get_screen_text()
+        machine.log(f"screen text: {screen!r}")
+        assert "REFINED" in screen, screen
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.strip() == "REFINED fellow Americans", text
+
+    with subtest("Enter before the refinement arrives commits the raw transcript"):
+        clear_document()
+        set_llm("delay")
+        added = count("candidate added")
+        requests = len(mock_requests().splitlines())
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "REFINED" not in text, text
+        machine.sleep(7)
+        assert len(mock_requests().splitlines()) == requests + 1
+        assert count("candidate added") == added
+        save()
+        assert saved_text() == text, saved_text()
+
+    with subtest("a stalled reply times out and the raw transcript still commits"):
+        clear_document()
+        set_llm("stall")
+        failed = count("refinement failed: timed out")
+        failed = failed + count("refinement failed: no first token")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        machine.wait_until_succeeds(
+            f"test $(journalctl _UID={UID} --no-pager -o cat | grep -cE 'refinement failed: (timed out|no first token)') -gt {failed}",
+            timeout=60,
+        )
+        machine.screenshot("stalled")
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "REFINED" not in text, text
+
+    with subtest("an error reply leaves the raw transcript confirmable"):
+        clear_document()
+        set_llm("error")
+        failed = count("refinement failed: llm returned 500")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        wait_log("refinement failed: llm returned 500", failed, "refinement failed", 60)
+        machine.send_key("ret")
+        machine.sleep(1)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "REFINED" not in text, text
+
+    with subtest("the mock receives the text before the cursor, and the logs do not"):
+        clear_document()
+        machine.send_chars("Before zzz.")
+        machine.sleep(1)
+        set_llm("ok")
+        requests = len(mock_requests().splitlines())
+        added = count("candidate added (total 2)")
+        c = count("1 candidate(s)")
+        dictate(jfk, 1500)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
+        sent = [json.loads(line) for line in mock_requests().splitlines()][requests:]
+        assert len(sent) == 1, sent
+        body = sent[0]
+        machine.log(f"request fields: {sorted(body)}")
+        user = body["messages"][1]["content"]
+        assert "<before>Before zzz.</before>" in user, user
+        assert "<after></after>" in user, user
+        assert body["temperature"] == 0 and body["stream"] is True, body
+        assert "Before zzz" not in journal()
+        machine.send_key("ret")
+        machine.sleep(1)
 
     machine.log("daemon and fcitx5 journal:\n" + journal())
 except Exception:

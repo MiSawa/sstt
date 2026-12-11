@@ -22,6 +22,16 @@
 
         [recording]
         max_seconds = 10
+
+        [llm.candidates]
+        base_url = "http://127.0.0.1:8081/v1"
+        model = "mock"
+        connect_seconds = 1
+        first_token_seconds = 8
+        total_seconds = 12
+
+        [llm.candidates.extra_body]
+        temperature = 0
       '';
     in
     {
@@ -86,6 +96,11 @@
                 ${pkgs.whisper-cpp}/bin/whisper-server -m ${model} --host 127.0.0.1 --port 8080 \
                   --inference-path /v1/audio/transcriptions -l en
               '';
+            };
+
+            systemd.services.mock-llm = {
+              wantedBy = [ "multi-user.target" ];
+              serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./mock-llm.py}";
             };
 
             systemd.user.services.sstt-daemon = {
