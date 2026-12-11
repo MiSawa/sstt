@@ -28,6 +28,7 @@
           dontUseCmakeConfigure = true;
           buildInputs = [ pkgs.alsa-lib ];
           preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
+          env.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };
 
         sstt-addon = pkgs.stdenv.mkDerivation {
