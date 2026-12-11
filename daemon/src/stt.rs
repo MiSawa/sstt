@@ -9,7 +9,7 @@ use crate::{
     audio::encode_wav,
     config::{Http, Load, Stt},
     glossary::Glossary,
-    worker::{Handle, Hints, Job, Policy},
+    worker::{Handle, Hints, Job, Policy, Stop, Transcript},
 };
 
 #[derive(Deserialize)]
@@ -166,20 +166,30 @@ impl Transcriber {
         })
     }
 
-    pub async fn transcribe(&self, job: Job, samples: Vec<f32>, before: &str) -> Result<String> {
+    pub async fn transcribe(
+        &self,
+        job: Job,
+        samples: Vec<f32>,
+        before: &str,
+    ) -> Result<Transcript> {
         match self {
             Self::Http(client, glossary) => {
                 let terms = glossary.terms();
-                client
-                    .transcribe(encode_wav(&samples)?, before, &terms)
-                    .await
+                Ok(Transcript {
+                    text: client
+                        .transcribe(encode_wav(&samples)?, before, &terms)
+                        .await?,
+                    stop: Stop::Complete,
+                })
             }
             Self::Worker(worker, glossary) => {
                 let hints = Hints {
                     before: before.to_owned(),
                     keywords: glossary.keywords(),
                 };
-                Ok(join_lines(&worker.transcribe(job, samples, hints).await?))
+                let mut transcript = worker.transcribe(job, samples, hints).await?;
+                transcript.text = join_lines(&transcript.text);
+                Ok(transcript)
             }
         }
     }

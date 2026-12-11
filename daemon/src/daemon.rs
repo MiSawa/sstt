@@ -14,7 +14,7 @@ use crate::{
     config, llm,
     session::{Action, Context, Event, Kind, Selection, Signal, State, step},
     stt::Transcriber,
-    worker::Job,
+    worker::{Job, Stop},
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
@@ -205,10 +205,16 @@ pub async fn serve(
                     let transcriber = transcriber.clone();
                     let events = events.clone();
                     transcription = Some(tokio::spawn(async move {
-                        let outcome = transcribe(id, recorder, &transcriber, &before)
-                            .await
-                            .map_err(|e| format!("{e:#}"));
-                        let _ = events.send(Event::Finished { id, outcome });
+                        let (outcome, cut_short) =
+                            match transcribe(id, recorder, &transcriber, &before).await {
+                                Ok((candidates, cut_short)) => (Ok(candidates), cut_short),
+                                Err(e) => (Err(format!("{e:#}")), false),
+                            };
+                        let _ = events.send(Event::Finished {
+                            id,
+                            outcome,
+                            cut_short,
+                        });
                     }));
                 }
                 Action::AbortRefinement => {
@@ -269,14 +275,23 @@ async fn transcribe(
     recorder: Option<Recorder>,
     transcriber: &Transcriber,
     before: &str,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, bool)> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
     if !has_speech(&samples) {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
-    let text = transcriber.transcribe(job, samples, before).await?;
-    Ok(if text.is_empty() { vec![] } else { vec![text] })
+    let heard = transcriber.transcribe(job, samples, before).await?;
+    let cut_short = heard.stop != Stop::Complete;
+    if cut_short {
+        log::warn!("the transcription was cut short ({:?})", heard.stop);
+    }
+    let candidates = if heard.text.is_empty() {
+        vec![]
+    } else {
+        vec![heard.text]
+    };
+    Ok((candidates, cut_short))
 }
 
 fn session(state: &State) -> Option<(u64, String)> {
@@ -313,6 +328,11 @@ async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
         Signal::Candidates(candidates) => {
             connection
                 .emit_signal(Some(to), PATH, NAME, "Candidates", &(id, candidates))
+                .await
+        }
+        Signal::Notice(message) => {
+            connection
+                .emit_signal(Some(to), PATH, NAME, "Notice", &(id, message))
                 .await
         }
         Signal::Failed(message) => {

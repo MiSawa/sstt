@@ -73,6 +73,7 @@ pub enum Event {
     Finished {
         id: u64,
         outcome: Result<Vec<String>, String>,
+        cut_short: bool,
     },
     Refined {
         id: u64,
@@ -86,6 +87,7 @@ pub enum Signal {
     Loading(bool),
     Instruction(String),
     Candidates(Vec<String>),
+    Notice(String),
     Failed(String),
 }
 
@@ -111,6 +113,7 @@ pub enum Action {
     },
 }
 
+pub const CUT_SHORT: &str = "途中で切れた恐れがあります";
 pub const EMPTY_REWRITE: &str = "書き換えの結果が空でした";
 
 fn teardown(state: &State) -> Option<Action> {
@@ -170,69 +173,78 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
                 signal: Signal::Failed(message),
             }],
         ),
-        (State::Transcribing { id, owner, kind }, Event::Finished { id: done, outcome })
-            if id == done =>
-        {
-            match outcome {
-                Ok(candidates) if !candidates.is_empty() => match kind {
-                    Kind::Dictate(context) => {
-                        let raw = candidates[0].clone();
-                        (
-                            State::Refining {
-                                id,
-                                owner: owner.clone(),
-                                rewrite: false,
-                            },
-                            vec![
-                                Action::Emit {
-                                    to: owner,
-                                    id,
-                                    signal: Signal::Candidates(candidates),
-                                },
-                                Action::BeginRefinement { raw, context },
-                            ],
-                        )
-                    }
-                    Kind::Rewrite(selection) => {
-                        let instruction = candidates[0].clone();
-                        (
-                            State::Refining {
-                                id,
-                                owner: owner.clone(),
-                                rewrite: true,
-                            },
-                            vec![
-                                Action::Emit {
-                                    to: owner,
-                                    id,
-                                    signal: Signal::Instruction(instruction.clone()),
-                                },
-                                Action::BeginRewrite {
-                                    selection,
-                                    instruction,
-                                },
-                            ],
-                        )
-                    }
-                },
-                Ok(candidates) => (
-                    State::Idle,
-                    vec![Action::Emit {
-                        to: owner,
+        (
+            State::Transcribing { id, owner, kind },
+            Event::Finished {
+                id: done,
+                outcome,
+                cut_short,
+            },
+        ) if id == done => match outcome {
+            Ok(candidates) if !candidates.is_empty() => match kind {
+                Kind::Dictate(context) => {
+                    let raw = candidates[0].clone();
+                    let mut actions = vec![Action::Emit {
+                        to: owner.clone(),
                         id,
                         signal: Signal::Candidates(candidates),
-                    }],
-                ),
-                Err(message) => (
-                    State::Idle,
-                    vec![Action::Emit {
-                        to: owner,
-                        id,
-                        signal: Signal::Failed(message),
-                    }],
-                ),
-            }
-        }
+                    }];
+                    if cut_short {
+                        actions.push(Action::Emit {
+                            to: owner.clone(),
+                            id,
+                            signal: Signal::Notice(CUT_SHORT.into()),
+                        });
+                    }
+                    actions.push(Action::BeginRefinement { raw, context });
+                    (
+                        State::Refining {
+                            id,
+                            owner: owner.clone(),
+                            rewrite: false,
+                        },
+                        actions,
+                    )
+                }
+                Kind::Rewrite(selection) => {
+                    let instruction = candidates[0].clone();
+                    (
+                        State::Refining {
+                            id,
+                            owner: owner.clone(),
+                            rewrite: true,
+                        },
+                        vec![
+                            Action::Emit {
+                                to: owner,
+                                id,
+                                signal: Signal::Instruction(instruction.clone()),
+                            },
+                            Action::BeginRewrite {
+                                selection,
+                                instruction,
+                            },
+                        ],
+                    )
+                }
+            },
+            Ok(candidates) => (
+                State::Idle,
+                vec![Action::Emit {
+                    to: owner,
+                    id,
+                    signal: Signal::Candidates(candidates),
+                }],
+            ),
+            Err(message) => (
+                State::Idle,
+                vec![Action::Emit {
+                    to: owner,
+                    id,
+                    signal: Signal::Failed(message),
+                }],
+            ),
+        },
         (State::Refining { id, owner, rewrite }, Event::Refined { id: done, outcome })
             if id == done =>
         {
@@ -440,6 +452,7 @@ mod tests {
             Event::Finished {
                 id: 9,
                 outcome: Ok(vec!["x".into()]),
+                cut_short: false,
             },
             Event::Refined {
                 id: 9,
@@ -467,6 +480,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Ok(vec!["late".into()]),
+                cut_short: false,
             },
         );
         assert_eq!((state, actions), (State::Idle, vec![]));
@@ -479,6 +493,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Ok(vec![]),
+                cut_short: false,
             },
         );
         assert_eq!(state, State::Idle);
@@ -495,6 +510,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Err("boom".into()),
+                cut_short: false,
             },
         );
         assert_eq!(
@@ -514,6 +530,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Ok(vec!["raw".into()]),
+                cut_short: false,
             },
         );
         assert_eq!(state, refining(1));
@@ -527,6 +544,64 @@ mod tests {
                 }
             ]
         );
+    }
+
+    fn notice(id: u64, message: &str) -> Action {
+        Action::Emit {
+            to: ":1.7".into(),
+            id,
+            signal: Signal::Notice(message.into()),
+        }
+    }
+
+    #[test]
+    fn a_cut_short_transcript_is_a_candidate_followed_by_a_notice() {
+        let (state, actions) = step(
+            transcribing(1),
+            Event::Finished {
+                id: 1,
+                outcome: Ok(vec!["raw".into()]),
+                cut_short: true,
+            },
+        );
+        assert_eq!(state, refining(1));
+        assert_eq!(
+            actions,
+            vec![
+                candidates(1, &["raw"]),
+                notice(1, CUT_SHORT),
+                Action::BeginRefinement {
+                    raw: "raw".into(),
+                    context: context()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_heard_or_a_rewrite_instruction_gets_no_notice() {
+        let (_, actions) = step(
+            transcribing(1),
+            Event::Finished {
+                id: 1,
+                outcome: Ok(vec![]),
+                cut_short: true,
+            },
+        );
+        assert_eq!(actions, vec![candidates(1, &[])]);
+        let (_, actions) = step(
+            State::Transcribing {
+                id: 1,
+                owner: ":1.7".into(),
+                kind: rewrite(),
+            },
+            Event::Finished {
+                id: 1,
+                outcome: Ok(vec!["do it".into()]),
+                cut_short: true,
+            },
+        );
+        assert!(!actions.contains(&notice(1, CUT_SHORT)));
     }
 
     #[test]
@@ -669,6 +744,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Ok(vec!["translate".into()]),
+                cut_short: false,
             },
         );
         assert_eq!(state, rewriting(1));
@@ -695,6 +771,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Ok(vec![]),
+                cut_short: false,
             },
         );
         assert_eq!(state, State::Idle);
@@ -704,6 +781,7 @@ mod tests {
             Event::Finished {
                 id: 1,
                 outcome: Err("boom".into()),
+                cut_short: false,
             },
         );
         assert_eq!(state, State::Idle);

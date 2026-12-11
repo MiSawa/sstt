@@ -107,6 +107,7 @@ struct Transcribing : Session {};
 struct Choosing : Session {
   std::vector<std::string> candidates;
   size_t index = 0;
+  std::string notice;
 };
 
 struct Selection {
@@ -337,6 +338,18 @@ public:
                          std::string message;
                          msg >> session >> message;
                          onFailed(session, message);
+                         return true;
+                       });
+    noticeMatch_ =
+        bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Notice"),
+                       [this](fcitx::dbus::Message &msg) {
+                         if (!fromDaemon(msg)) {
+                           return true;
+                         }
+                         uint64_t session = 0;
+                         std::string message;
+                         msg >> session >> message;
+                         onNotice(session, std::move(message));
                          return true;
                        });
     SSTT_LOG() << "sstt ready";
@@ -730,6 +743,17 @@ private:
     render(ic, choosing, window);
   }
 
+  void onNotice(uint64_t session, std::string message) {
+    auto *choosing = std::get_if<Choosing>(&state_);
+    if (!choosing || choosing->id != session || !choosing->ic.get()) {
+      return;
+    }
+    SSTT_DEBUG() << "session " << session << ": notice shown";
+    choosing->notice = std::move(message);
+    render(choosing->ic.get(), *choosing,
+           choosing->ic.get()->inputPanel().candidateList() != nullptr);
+  }
+
   void append(Choosing &choosing, std::vector<std::string> candidates) {
     auto *ic = choosing.ic.get();
     if (!ic || candidates.empty()) {
@@ -753,6 +777,9 @@ private:
     if (count > 1) {
       aux += std::string(aux.empty() ? "" : " ") +
              std::to_string(choosing.index + 1) + "/" + std::to_string(count);
+    }
+    if (!choosing.notice.empty()) {
+      aux += std::string(aux.empty() ? "" : " ") + choosing.notice;
     }
     if (!aux.empty()) {
       panel.setAuxUp(fcitx::Text(aux));
@@ -858,8 +885,8 @@ private:
   fcitx::TrackableObjectReference<fcitx::InputContext> reportedBy_;
   bool reportedStale_ = false;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
-      failedMatch_, transcribingMatch_, instructionMatch_, startSlot_,
-      stopSlot_;
+      failedMatch_, noticeMatch_, transcribingMatch_, instructionMatch_,
+      startSlot_, stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;

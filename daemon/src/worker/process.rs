@@ -15,7 +15,7 @@ use tokio::{
 
 use super::{
     lifecycle::{self, Action, Event, Job, Policy, State, Timer},
-    protocol::{self, Hints, Message},
+    protocol::{self, Hints, Message, Transcript},
 };
 use crate::config;
 
@@ -37,7 +37,7 @@ pub fn check_model_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-type Outcome = Result<String, String>;
+type Outcome = Result<Transcript, String>;
 
 enum Order {
     Want,
@@ -73,7 +73,12 @@ impl Handle {
         let _ = self.commands.send(Order::Want);
     }
 
-    pub async fn transcribe(&self, job: Job, samples: Vec<f32>, hints: Hints) -> Result<String> {
+    pub async fn transcribe(
+        &self,
+        job: Job,
+        samples: Vec<f32>,
+        hints: Hints,
+    ) -> Result<Transcript> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Order::Submit {
@@ -417,9 +422,9 @@ fn event_of(message: Message) -> Option<Event> {
     Some(match message {
         Message::Ready { protocol, model } => Event::Ready { protocol, model },
         Message::Fatal { error } => Event::Fatal(format!("the worker could not start: {error}")),
-        Message::End { id, text } => Event::Finished {
+        Message::End { id, text, stop } => Event::Finished {
             job: job_of(&id)?,
-            outcome: Ok(text),
+            outcome: Ok(Transcript { text, stop }),
         },
         Message::Cancelled { id } => Event::Finished {
             job: job_of(&id)?,

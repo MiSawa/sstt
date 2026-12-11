@@ -34,6 +34,42 @@ impl std::fmt::Display for WorkerError {
     }
 }
 
+/// Why the worker stopped writing. Anything but `complete` (`model_limit`, or a value a newer
+/// worker adds) means the text may be cut short.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(from = "String")]
+pub enum Stop {
+    #[default]
+    Complete,
+    Other(String),
+}
+
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        if reason == "complete" {
+            Self::Complete
+        } else {
+            Self::Other(reason)
+        }
+    }
+}
+
+/// What a recognition returns: the text, and why the worker stopped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transcript {
+    pub text: String,
+    pub stop: Stop,
+}
+
+impl From<&str> for Transcript {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            stop: Stop::Complete,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -51,6 +87,8 @@ pub enum Message {
         id: String,
         #[serde(default)]
         text: String,
+        #[serde(default)]
+        stop: Stop,
     },
     Error {
         id: Option<String>,
@@ -316,7 +354,8 @@ mod tests {
                 .unwrap(),
             Message::End {
                 id: "a".into(),
-                text: "hi".into()
+                text: "hi".into(),
+                stop: Stop::Complete,
             }
         );
         assert_eq!(
@@ -340,6 +379,37 @@ mod tests {
         assert_eq!(
             parse_message(r#"{"type":"something_new","id":"a"}"#).unwrap(),
             Message::Other
+        );
+    }
+
+    fn stop_of(line: &str) -> Stop {
+        match parse_message(line).unwrap() {
+            Message::End { stop, .. } => stop,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_stop_reason_of_an_end_is_read() {
+        assert_eq!(
+            stop_of(r#"{"type":"end","id":"a","text":"t","stop":"model_limit"}"#),
+            Stop::Other("model_limit".into())
+        );
+        assert_eq!(
+            stop_of(r#"{"type":"end","id":"a","text":"t","stop":"something_new"}"#),
+            Stop::Other("something_new".into())
+        );
+        assert_eq!(
+            stop_of(r#"{"type":"end","id":"a","text":"t","stop":"complete"}"#),
+            Stop::Complete
+        );
+    }
+
+    #[test]
+    fn an_end_without_a_stop_counts_as_complete() {
+        assert_eq!(
+            stop_of(r#"{"type":"end","id":"a","text":"t"}"#),
+            Stop::Complete
         );
     }
 

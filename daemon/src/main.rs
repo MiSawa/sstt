@@ -80,7 +80,7 @@ async fn main() -> Result<()> {
             let samples = audio::read_wav_16k(&wav)?;
             let text = transcriber.transcribe(1, samples, &before).await;
             transcriber.shutdown().await;
-            println!("{}", text?);
+            println!("{}", text?.text);
             Ok(())
         }
     }

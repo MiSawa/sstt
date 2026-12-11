@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::protocol::{self, ModelInfo};
+use super::protocol::{self, ModelInfo, Transcript};
 
 pub type Job = u64;
 
@@ -60,7 +60,7 @@ pub enum Event {
     Fatal(String),
     Finished {
         job: Job,
-        outcome: Result<String, String>,
+        outcome: Result<Transcript, String>,
     },
     Exited,
     Timer(Timer),
@@ -76,7 +76,7 @@ pub enum Action {
     SendCancel(Job),
     Reply {
         job: Job,
-        outcome: Result<String, String>,
+        outcome: Result<Transcript, String>,
     },
     Arm(Timer, Duration),
     Disarm(Timer),
