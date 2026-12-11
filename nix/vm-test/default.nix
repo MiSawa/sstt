@@ -89,10 +89,12 @@
               "${pkgsOuter.gnome-shell}/bin/gnome-shell --unsafe-mode"
             ];
 
-            systemd.user.services."app-org.fcitx.Fcitx5@autostart".serviceConfig.ExecStart = [
-              ""
-              "${pkgs.lib.getExe' config.i18n.inputMethod.package "fcitx5"} --verbose=sstt=5"
-            ];
+            environment.etc."xdg/autostart/org.fcitx.Fcitx5.desktop".source =
+              pkgs.runCommand "fcitx5-autostart.desktop" { }
+                ''
+                  sed 's|^Exec=.*|Exec=${config.i18n.inputMethod.package}/bin/fcitx5 --verbose=sstt=5|' \
+                    ${config.i18n.inputMethod.package}/etc/xdg/autostart/org.fcitx.Fcitx5.desktop > $out
+                '';
 
             environment.systemPackages = [
               pkgs.gnome-text-editor
