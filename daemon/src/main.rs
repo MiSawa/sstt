@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 struct Cli {
-    /// Config file (default: $XDG_CONFIG_HOME/sstt/config.toml)
+    /// Config file (default: $SSTT_CONFIG_DIR/config.toml, else $XDG_CONFIG_HOME/sstt/config.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]

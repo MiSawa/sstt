@@ -195,12 +195,17 @@ pub fn parse(text: &str) -> Result<Config> {
 }
 
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_default();
-    base.join("sstt/config.toml")
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    config_dir(var("SSTT_CONFIG_DIR"), var("XDG_CONFIG_HOME"), var("HOME")).join("config.toml")
+}
+
+fn config_dir(sstt: Option<PathBuf>, xdg: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    sstt.filter(|p| p.is_absolute()).unwrap_or_else(|| {
+        xdg.filter(|p| p.is_absolute())
+            .or_else(|| home.map(|h| h.join(".config")))
+            .unwrap_or_default()
+            .join("sstt")
+    })
 }
 
 /// A missing file means the defaults.
@@ -215,6 +220,30 @@ pub fn load(path: &Path) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_dir_prefers_sstt_then_xdg_then_home() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(config_dir(p("/s"), p("/x"), p("/h")), PathBuf::from("/s"));
+        assert_eq!(config_dir(None, p("/x"), p("/h")), PathBuf::from("/x/sstt"));
+        assert_eq!(
+            config_dir(None, None, p("/h")),
+            PathBuf::from("/h/.config/sstt")
+        );
+    }
+
+    #[test]
+    fn config_dir_ignores_relative_values() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            config_dir(p("s"), p("/x"), p("/h")),
+            PathBuf::from("/x/sstt")
+        );
+        assert_eq!(
+            config_dir(p("s"), p("x"), p("/h")),
+            PathBuf::from("/h/.config/sstt")
+        );
+    }
 
     #[test]
     fn http_section_overrides_and_missing_keys_keep_defaults() {
