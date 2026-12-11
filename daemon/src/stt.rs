@@ -8,7 +8,8 @@ use tokio::sync::watch;
 use crate::{
     audio::encode_wav,
     config::{Http, Load, Stt},
-    worker::{Handle, Job, Policy},
+    glossary::Glossary,
+    worker::{Handle, Hints, Job, Policy},
 };
 
 #[derive(Deserialize)]
@@ -69,8 +70,8 @@ impl HttpClient {
         })
     }
 
-    pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String> {
-        let form = Form::new()
+    pub async fn transcribe(&self, wav: Vec<u8>, before: &str) -> Result<String> {
+        let mut form = Form::new()
             .text("model", self.config.model.clone())
             .text("language", self.config.language.clone())
             .text("response_format", "json")
@@ -80,6 +81,9 @@ impl HttpClient {
                     .file_name("audio.wav")
                     .mime_str("audio/wav")?,
             );
+        if !before.is_empty() {
+            form = form.text("prompt", before.to_owned());
+        }
         let mut request = self
             .http
             .post(endpoint(&self.config.base_url))
@@ -99,11 +103,11 @@ impl HttpClient {
 
 pub enum Transcriber {
     Http(HttpClient),
-    Worker(Handle),
+    Worker(Handle, Glossary),
 }
 
 impl Transcriber {
-    pub fn new(config: Stt) -> Result<Self> {
+    pub fn new(config: Stt, glossary: Glossary) -> Result<Self> {
         Ok(match config {
             Stt::Http(http) => Self::Http(HttpClient::new(http)?),
             Stt::Worker(worker) => {
@@ -114,20 +118,26 @@ impl Transcriber {
                 if load == Load::Startup {
                     handle.want();
                 }
-                Self::Worker(handle)
+                Self::Worker(handle, glossary)
             }
         })
     }
 
-    pub async fn transcribe(&self, job: Job, samples: Vec<f32>) -> Result<String> {
+    pub async fn transcribe(&self, job: Job, samples: Vec<f32>, before: &str) -> Result<String> {
         match self {
-            Self::Http(client) => client.transcribe(encode_wav(&samples)?).await,
-            Self::Worker(worker) => Ok(join_lines(&worker.transcribe(job, samples).await?)),
+            Self::Http(client) => client.transcribe(encode_wav(&samples)?, before).await,
+            Self::Worker(worker, glossary) => {
+                let hints = Hints {
+                    before: before.to_owned(),
+                    keywords: glossary.keywords(),
+                };
+                Ok(join_lines(&worker.transcribe(job, samples, hints).await?))
+            }
         }
     }
 
     pub fn want(&self) {
-        if let Self::Worker(worker) = self {
+        if let Self::Worker(worker, _) = self {
             worker.want();
         }
     }
@@ -135,18 +145,18 @@ impl Transcriber {
     pub fn ready(&self) -> Option<watch::Receiver<bool>> {
         match self {
             Self::Http(_) => None,
-            Self::Worker(worker) => Some(worker.ready()),
+            Self::Worker(worker, _) => Some(worker.ready()),
         }
     }
 
     pub fn abort(&self, job: Job) {
-        if let Self::Worker(worker) = self {
+        if let Self::Worker(worker, _) = self {
             worker.abort(job);
         }
     }
 
     pub async fn shutdown(&self) {
-        if let Self::Worker(worker) = self {
+        if let Self::Worker(worker, _) = self {
             worker.shutdown().await;
         }
     }

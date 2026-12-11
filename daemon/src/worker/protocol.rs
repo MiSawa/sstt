@@ -106,6 +106,31 @@ pub fn accepted_options(configured: &Map<String, Value>, model: &ModelInfo) -> O
     Options { accepted, skipped }
 }
 
+#[derive(Default)]
+pub struct Hints {
+    pub before: String,
+    pub keywords: String,
+}
+
+impl std::fmt::Debug for Hints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hints(..)")
+    }
+}
+
+pub fn job_options(configured: &Map<String, Value>, model: &ModelInfo, hints: &Hints) -> Options {
+    let mut options = accepted_options(configured, model);
+    let takes = |name: &str| model.options.iter().any(|o| o.name == name);
+    for (name, text) in [("prompt", &hints.before), ("keywords", &hints.keywords)] {
+        if takes(name) && !text.is_empty() && !options.accepted.contains_key(name) {
+            options
+                .accepted
+                .insert(name.into(), Value::String(text.clone()));
+        }
+    }
+    options
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request<'a> {
@@ -206,6 +231,82 @@ mod tests {
         let options = accepted_options(configured.as_object().unwrap(), &model);
         assert_eq!(Value::Object(options.accepted), json!({"language": "ja"}));
         assert_eq!(options.skipped, ["prompt"]);
+    }
+
+    fn model_taking(names: &[&str]) -> ModelInfo {
+        ModelInfo {
+            name: "m".into(),
+            task: "recognition".into(),
+            options: names
+                .iter()
+                .map(|n| OptionInfo { name: (*n).into() })
+                .collect(),
+        }
+    }
+
+    fn sent(names: &[&str], configured: Value) -> Value {
+        let hints = Hints {
+            before: "前の文".into(),
+            keywords: "Haas=ハース".into(),
+        };
+        let options = job_options(
+            configured.as_object().unwrap(),
+            &model_taking(names),
+            &hints,
+        );
+        Value::Object(options.accepted)
+    }
+
+    #[test]
+    fn the_text_before_the_cursor_goes_only_to_a_model_that_takes_prompt() {
+        assert_eq!(sent(&["prompt"], json!({})), json!({"prompt": "前の文"}));
+    }
+
+    #[test]
+    fn the_glossary_goes_only_to_a_model_that_takes_keywords() {
+        assert_eq!(
+            sent(&["language", "keywords"], json!({"language": "ja"})),
+            json!({"language": "ja", "keywords": "Haas=ハース"})
+        );
+    }
+
+    #[test]
+    fn a_model_that_takes_both_gets_both() {
+        assert_eq!(
+            sent(&["prompt", "keywords"], json!({})),
+            json!({"prompt": "前の文", "keywords": "Haas=ハース"})
+        );
+    }
+
+    #[test]
+    fn a_model_that_takes_neither_gets_neither() {
+        assert_eq!(
+            sent(&["language"], json!({"language": "ja"})),
+            json!({"language": "ja"})
+        );
+    }
+
+    #[test]
+    fn an_empty_hint_is_not_sent_and_a_configured_option_is_kept() {
+        let model = model_taking(&["prompt", "keywords"]);
+        let configured = json!({"prompt": "fixed"});
+        let options = job_options(configured.as_object().unwrap(), &model, &Hints::default());
+        assert_eq!(Value::Object(options.accepted), json!({"prompt": "fixed"}));
+        let hints = Hints {
+            before: "ctx".into(),
+            keywords: String::new(),
+        };
+        let options = job_options(configured.as_object().unwrap(), &model, &hints);
+        assert_eq!(Value::Object(options.accepted), json!({"prompt": "fixed"}));
+    }
+
+    #[test]
+    fn hints_never_show_in_debug_output() {
+        let hints = Hints {
+            before: "secret".into(),
+            keywords: "secret=x".into(),
+        };
+        assert!(!format!("{hints:?}").contains("secret"));
     }
 
     #[test]

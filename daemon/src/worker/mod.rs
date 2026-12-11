@@ -4,3 +4,4 @@ pub mod protocol;
 
 pub use lifecycle::{Job, Policy};
 pub use process::Handle;
+pub use protocol::Hints;

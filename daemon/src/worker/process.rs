@@ -15,7 +15,7 @@ use tokio::{
 
 use super::{
     lifecycle::{self, Action, Event, Job, Policy, State, Timer},
-    protocol::{self, Message},
+    protocol::{self, Hints, Message},
 };
 use crate::config;
 
@@ -44,6 +44,7 @@ enum Order {
     Submit {
         job: Job,
         samples: Vec<f32>,
+        hints: Hints,
         reply: oneshot::Sender<Outcome>,
     },
     Abort(Job),
@@ -72,12 +73,13 @@ impl Handle {
         let _ = self.commands.send(Order::Want);
     }
 
-    pub async fn transcribe(&self, job: Job, samples: Vec<f32>) -> Result<String> {
+    pub async fn transcribe(&self, job: Job, samples: Vec<f32>, hints: Hints) -> Result<String> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Order::Submit {
                 job,
                 samples,
+                hints,
                 reply,
             })
             .map_err(|_| anyhow!("the worker supervisor has stopped"))?;
@@ -134,6 +136,7 @@ fn kill_group(child: &Child) {
 
 struct Entry {
     samples: Option<Vec<f32>>,
+    hints: Hints,
     reply: oneshot::Sender<Outcome>,
 }
 
@@ -201,8 +204,8 @@ impl Supervisor {
                 tokio::select! {
                     command = inbox.recv() => match command {
                         Some(Order::Want) => Event::Want,
-                        Some(Order::Submit { job, samples, reply }) => {
-                            self.jobs.insert(job, Entry { samples: Some(samples), reply });
+                        Some(Order::Submit { job, samples, hints, reply }) => {
+                            self.jobs.insert(job, Entry { samples: Some(samples), hints, reply });
                             Event::Submit(job)
                         }
                         Some(Order::Abort(job)) => Event::Abort(job),
@@ -305,15 +308,19 @@ impl Supervisor {
     }
 
     fn send(&mut self, job: Job) -> Result<()> {
-        let samples = self
+        let entry = self
             .jobs
             .get_mut(&job)
-            .and_then(|entry| entry.samples.take())
+            .ok_or_else(|| anyhow!("job {job} is not known"))?;
+        let samples = entry
+            .samples
+            .take()
             .ok_or_else(|| anyhow!("job {job} has no audio"))?;
+        let hints = std::mem::take(&mut entry.hints);
         let State::Busy { model, .. } = &self.state else {
             bail!("no model is ready");
         };
-        let options = protocol::accepted_options(&self.config.options, model);
+        let options = protocol::job_options(&self.config.options, model, &hints);
         let lines = protocol::transcribe_lines(&request_id(job), &samples, &options.accepted);
         self.write(lines)
     }

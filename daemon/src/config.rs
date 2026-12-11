@@ -124,9 +124,21 @@ pub struct Llm {
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    pub glossary_file: Option<PathBuf>,
     pub stt: Stt,
     pub recording: Recording,
     pub llm: Llm,
+}
+
+impl Config {
+    pub fn glossary_file(&self) -> Option<PathBuf> {
+        self.glossary_file.clone().or_else(|| {
+            self.llm
+                .candidates
+                .as_ref()
+                .and_then(|group| group.glossary_file.clone())
+        })
+    }
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -237,6 +249,24 @@ mod tests {
     #[test]
     fn a_candidates_group_without_a_model_is_an_error() {
         assert!(parse("[llm.candidates]\nbase_url = \"http://h/v1\"\n").is_err());
+    }
+
+    #[test]
+    fn the_glossary_is_a_setting_of_its_own_and_the_candidates_one_still_counts() {
+        let candidates = "[llm.candidates]\nbase_url = \"http://h/v1\"\nmodel = \"m\"\nglossary_file = \"/g/old\"\n";
+        assert_eq!(parse("").unwrap().glossary_file(), None);
+        assert_eq!(
+            parse(candidates).unwrap().glossary_file(),
+            Some("/g/old".into())
+        );
+        let both = format!("glossary_file = \"/g/new\"\n{candidates}");
+        assert_eq!(parse(&both).unwrap().glossary_file(), Some("/g/new".into()));
+        assert_eq!(
+            parse("glossary_file = \"/g/new\"\n")
+                .unwrap()
+                .glossary_file(),
+            Some("/g/new".into())
+        );
     }
 
     #[test]

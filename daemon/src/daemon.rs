@@ -184,11 +184,15 @@ pub async fn serve(
                 }
                 Action::BeginTranscription => {
                     let recorder = capture.take();
+                    let before = match &state {
+                        State::Transcribing { context, .. } => context.before.clone(),
+                        _ => String::new(),
+                    };
                     transcribing_id = Some(id);
                     let transcriber = transcriber.clone();
                     let events = events.clone();
                     transcription = Some(tokio::spawn(async move {
-                        let outcome = transcribe(id, recorder, &transcriber)
+                        let outcome = transcribe(id, recorder, &transcriber, &before)
                             .await
                             .map_err(|e| format!("{e:#}"));
                         let _ = events.send(Event::Finished { id, outcome });
@@ -233,13 +237,14 @@ async fn transcribe(
     job: Job,
     recorder: Option<Recorder>,
     transcriber: &Transcriber,
+    before: &str,
 ) -> Result<Vec<String>> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
     if !has_speech(&samples) {
         return Ok(vec![]);
     }
-    let text = transcriber.transcribe(job, samples).await?;
+    let text = transcriber.transcribe(job, samples, before).await?;
     Ok(if text.is_empty() { vec![] } else { vec![text] })
 }
 
