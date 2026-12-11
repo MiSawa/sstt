@@ -19,6 +19,9 @@
         [stt]
         base_url = "http://127.0.0.1:8080/v1"
         language = "en"
+
+        [recording]
+        max_seconds = 10
       '';
     in
     {

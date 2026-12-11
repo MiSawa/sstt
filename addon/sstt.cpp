@@ -99,8 +99,7 @@ bool releases(const Hold &hold, const fcitx::Key &key) {
          (fcitx::Key::keySymToStates(key.sym()) & hold.modifiers);
 }
 
-bool stopsRecording(HotkeyMode mode, bool freshHotkeyPress,
-                    bool releasedHold) {
+bool stopsRecording(HotkeyMode mode, bool freshHotkeyPress, bool releasedHold) {
   switch (mode) {
   case HotkeyMode::PushToTalk:
     return releasedHold;
