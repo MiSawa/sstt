@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod daemon;
+mod llm;
 mod session;
 mod stt;
 
@@ -38,7 +39,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Run { wav } => {
             let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);
-            daemon::serve(source, client, config.recording).await
+            let refiner = config.llm.candidates.map(llm::Client::new).transpose()?;
+            daemon::serve(source, client, refiner, config.recording).await
         }
         Command::Transcribe { wav } => {
             let samples = audio::read_wav_16k(&wav)?;

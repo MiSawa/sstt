@@ -39,11 +39,50 @@ impl Default for Recording {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct LlmGroup {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_body: Option<toml::Table>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub glossary_file: Option<PathBuf>,
+    #[serde(default = "default_connect_seconds")]
+    pub connect_seconds: f64,
+    #[serde(default = "default_first_token_seconds")]
+    pub first_token_seconds: f64,
+    #[serde(default = "default_total_seconds")]
+    pub total_seconds: f64,
+}
+
+fn default_connect_seconds() -> f64 {
+    2.0
+}
+
+fn default_first_token_seconds() -> f64 {
+    5.0
+}
+
+fn default_total_seconds() -> f64 {
+    20.0
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Llm {
+    pub candidates: Option<LlmGroup>,
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub stt: Stt,
     pub recording: Recording,
+    pub llm: Llm,
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -90,6 +129,28 @@ mod tests {
             config.recording.silence_seconds,
             Recording::default().silence_seconds
         );
+    }
+
+    #[test]
+    fn the_candidates_group_takes_defaults_for_timeouts_and_is_absent_by_default() {
+        assert_eq!(parse("").unwrap().llm.candidates, None);
+        let config = parse(
+            "[llm.candidates]\nbase_url = \"http://h/v1\"\nmodel = \"m\"\nfirst_token_seconds = 3\n\n[llm.candidates.extra_body]\ntemperature = 0.2\n",
+        )
+        .unwrap();
+        let group = config.llm.candidates.unwrap();
+        assert_eq!(group.connect_seconds, 2.0);
+        assert_eq!(group.first_token_seconds, 3.0);
+        assert_eq!(group.total_seconds, 20.0);
+        assert_eq!(
+            group.extra_body.unwrap()["temperature"].as_float(),
+            Some(0.2)
+        );
+    }
+
+    #[test]
+    fn a_candidates_group_without_a_model_is_an_error() {
+        assert!(parse("[llm.candidates]\nbase_url = \"http://h/v1\"\n").is_err());
     }
 
     #[test]

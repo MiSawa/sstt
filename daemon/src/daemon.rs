@@ -1,20 +1,40 @@
-use std::time::Duration;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
-use zbus::{Connection, interface, message::Header};
+use zbus::{Connection, OwnedVariant, interface, message::Header};
 
 use crate::{
     audio::{Recorder, Source, encode_wav, has_speech},
-    config,
-    session::{Action, Event, Signal, State, step},
-    stt::Client,
+    config, llm,
+    session::{Action, Context, Event, Signal, State, step},
+    stt,
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
 const WATCHDOG_PERIOD: Duration = Duration::from_millis(250);
 
 pub const PATH: &str = "/dev/sstt/Daemon1";
+const MAX_BEFORE_CHARS: usize = 500;
+const MAX_AFTER_CHARS: usize = 200;
+
+fn text_of(context: &HashMap<String, OwnedVariant>, key: &str) -> String {
+    context
+        .get(key)
+        .and_then(|v| <&str>::try_from(v).ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn context_of(context: &HashMap<String, OwnedVariant>) -> Context {
+    let before = text_of(context, "before");
+    let after = text_of(context, "after");
+    let skip = before.chars().count().saturating_sub(MAX_BEFORE_CHARS);
+    Context {
+        before: before.chars().skip(skip).collect(),
+        after: after.chars().take(MAX_AFTER_CHARS).collect(),
+    }
+}
 
 pub struct Interface {
     events: mpsc::UnboundedSender<Event>,
@@ -22,9 +42,18 @@ pub struct Interface {
 
 #[interface(name = "dev.sstt.Daemon1")]
 impl Interface {
-    async fn start(&self, session: u64, #[zbus(header)] header: Header<'_>) {
+    async fn start(
+        &self,
+        session: u64,
+        context: HashMap<String, OwnedVariant>,
+        #[zbus(header)] header: Header<'_>,
+    ) {
         let owner = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        let _ = self.events.send(Event::Start { id: session, owner });
+        let _ = self.events.send(Event::Start {
+            id: session,
+            owner,
+            context: context_of(&context),
+        });
     }
 
     async fn stop(&self, session: u64) {
@@ -36,7 +65,12 @@ impl Interface {
     }
 }
 
-pub async fn serve(source: Source, client: Client, limits: config::Recording) -> Result<()> {
+pub async fn serve(
+    source: Source,
+    client: stt::Client,
+    refiner: Option<llm::Client>,
+    limits: config::Recording,
+) -> Result<()> {
     let (events, mut inbox) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()
         .name(NAME)
@@ -50,10 +84,12 @@ pub async fn serve(source: Source, client: Client, limits: config::Recording) ->
         .await?;
     eprintln!("sstt-daemon: serving {NAME} at {PATH}");
 
-    let client = std::sync::Arc::new(client);
+    let client = Arc::new(client);
+    let refiner = refiner.map(Arc::new);
     let mut state = State::Idle;
     let mut capture: Option<Recorder> = None;
     let mut transcription: Option<JoinHandle<()>> = None;
+    let mut refinement: Option<JoinHandle<()>> = None;
     let mut recording_since = Instant::now();
     let mut watchdog = tokio::time::interval(WATCHDOG_PERIOD);
 
@@ -80,7 +116,9 @@ pub async fn serve(source: Source, client: Client, limits: config::Recording) ->
         let (next, actions) = step(state.clone(), event);
         let id = match &next {
             State::Idle => 0,
-            State::Recording { id, .. } | State::Transcribing { id, .. } => *id,
+            State::Recording { id, .. }
+            | State::Transcribing { id, .. }
+            | State::Refining { id, .. } => *id,
         };
         if next != state {
             eprintln!("sstt-daemon: {state:?} -> {next:?}");
@@ -117,6 +155,28 @@ pub async fn serve(source: Source, client: Client, limits: config::Recording) ->
                         let _ = events.send(Event::Finished { id, outcome });
                     }));
                 }
+                Action::AbortRefinement => {
+                    if let Some(task) = refinement.take() {
+                        task.abort();
+                    }
+                }
+                Action::BeginRefinement { raw, context } => {
+                    let refiner = refiner.clone();
+                    let events = events.clone();
+                    refinement = Some(tokio::spawn(async move {
+                        let outcome = match refiner {
+                            Some(refiner) => {
+                                refiner.refine(&context.before, &context.after, &raw).await
+                            }
+                            None => Ok(vec![]),
+                        };
+                        if let Err(e) = &outcome {
+                            eprintln!("sstt-daemon: refinement failed: {e:#}");
+                        }
+                        let outcome = outcome.map_err(|e| format!("{e:#}"));
+                        let _ = events.send(Event::Refined { id, outcome });
+                    }));
+                }
                 Action::Emit { to, id, signal } => emit(&connection, &to, id, signal).await,
             }
         }
@@ -124,7 +184,7 @@ pub async fn serve(source: Source, client: Client, limits: config::Recording) ->
     Ok(())
 }
 
-async fn transcribe(recorder: Option<Recorder>, client: &Client) -> Result<Vec<String>> {
+async fn transcribe(recorder: Option<Recorder>, client: &stt::Client) -> Result<Vec<String>> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
     if !has_speech(&samples) {

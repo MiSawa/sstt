@@ -1,8 +1,34 @@
+use std::fmt;
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Context {
+    pub before: String,
+    pub after: String,
+}
+
+impl fmt::Debug for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Context(..)")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
     Idle,
-    Recording { id: u64, owner: String },
-    Transcribing { id: u64, owner: String },
+    Recording {
+        id: u64,
+        owner: String,
+        context: Context,
+    },
+    Transcribing {
+        id: u64,
+        owner: String,
+        context: Context,
+    },
+    Refining {
+        id: u64,
+        owner: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +36,7 @@ pub enum Event {
     Start {
         id: u64,
         owner: String,
+        context: Context,
     },
     Stop {
         id: u64,
@@ -31,6 +58,10 @@ pub enum Event {
         id: u64,
         outcome: Result<Vec<String>, String>,
     },
+    Refined {
+        id: u64,
+        outcome: Result<Vec<String>, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +77,8 @@ pub enum Action {
     DropCapture,
     AbortTranscription,
     BeginTranscription,
+    BeginRefinement { raw: String, context: Context },
+    AbortRefinement,
     Emit { to: String, id: u64, signal: Signal },
 }
 
@@ -54,19 +87,20 @@ fn teardown(state: &State) -> Option<Action> {
         State::Idle => None,
         State::Recording { .. } => Some(Action::DropCapture),
         State::Transcribing { .. } => Some(Action::AbortTranscription),
+        State::Refining { .. } => Some(Action::AbortRefinement),
     }
 }
 
 /// Calls and results for any id but the current session's leave the state alone.
 pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
     match (state, event) {
-        (state, Event::Start { id, owner }) => {
+        (state, Event::Start { id, owner, context }) => {
             let mut actions: Vec<_> = teardown(&state).into_iter().collect();
             actions.push(Action::OpenCapture);
-            (State::Recording { id, owner }, actions)
+            (State::Recording { id, owner, context }, actions)
         }
         (
-            State::Recording { id, owner },
+            State::Recording { id, owner, context },
             Event::Stop { id: stop }
             | Event::LimitReached { id: stop }
             | Event::SilenceDetected { id: stop },
@@ -74,6 +108,7 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
             State::Transcribing {
                 id,
                 owner: owner.clone(),
+                context,
             },
             vec![
                 Action::Emit {
@@ -85,13 +120,13 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
             ],
         ),
         (
-            state @ (State::Recording { .. } | State::Transcribing { .. }),
+            state @ (State::Recording { .. } | State::Transcribing { .. } | State::Refining { .. }),
             Event::Cancel { id: cancel },
         ) if current_id(&state) == Some(cancel) => {
             (State::Idle, teardown(&state).into_iter().collect())
         }
         (
-            State::Recording { id, owner },
+            State::Recording { id, owner, .. },
             Event::CaptureFailed {
                 id: failed,
                 message,
@@ -104,21 +139,55 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
                 signal: Signal::Failed(message),
             }],
         ),
-        (State::Transcribing { id, owner }, Event::Finished { id: done, outcome })
+        (State::Transcribing { id, owner, context }, Event::Finished { id: done, outcome })
             if id == done =>
         {
-            let signal = match outcome {
-                Ok(candidates) => Signal::Candidates(candidates),
-                Err(message) => Signal::Failed(message),
-            };
-            (
-                State::Idle,
-                vec![Action::Emit {
+            match outcome {
+                Ok(candidates) if !candidates.is_empty() => {
+                    let raw = candidates[0].clone();
+                    (
+                        State::Refining {
+                            id,
+                            owner: owner.clone(),
+                        },
+                        vec![
+                            Action::Emit {
+                                to: owner,
+                                id,
+                                signal: Signal::Candidates(candidates),
+                            },
+                            Action::BeginRefinement { raw, context },
+                        ],
+                    )
+                }
+                Ok(candidates) => (
+                    State::Idle,
+                    vec![Action::Emit {
+                        to: owner,
+                        id,
+                        signal: Signal::Candidates(candidates),
+                    }],
+                ),
+                Err(message) => (
+                    State::Idle,
+                    vec![Action::Emit {
+                        to: owner,
+                        id,
+                        signal: Signal::Failed(message),
+                    }],
+                ),
+            }
+        }
+        (State::Refining { id, owner }, Event::Refined { id: done, outcome }) if id == done => {
+            let actions = match outcome {
+                Ok(candidates) if !candidates.is_empty() => vec![Action::Emit {
                     to: owner,
                     id,
-                    signal,
+                    signal: Signal::Candidates(candidates),
                 }],
-            )
+                _ => vec![],
+            };
+            (State::Idle, actions)
         }
         (state, _) => (state, vec![]),
     }
@@ -127,7 +196,9 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
 fn current_id(state: &State) -> Option<u64> {
     match state {
         State::Idle => None,
-        State::Recording { id, .. } | State::Transcribing { id, .. } => Some(*id),
+        State::Recording { id, .. }
+        | State::Transcribing { id, .. }
+        | State::Refining { id, .. } => Some(*id),
     }
 }
 
@@ -135,10 +206,18 @@ fn current_id(state: &State) -> Option<u64> {
 mod tests {
     use super::*;
 
+    fn context() -> Context {
+        Context {
+            before: "before".into(),
+            after: "after".into(),
+        }
+    }
+
     fn recording(id: u64) -> State {
         State::Recording {
             id,
             owner: ":1.7".into(),
+            context: context(),
         }
     }
 
@@ -146,38 +225,44 @@ mod tests {
         State::Transcribing {
             id,
             owner: ":1.7".into(),
+            context: context(),
+        }
+    }
+
+    fn refining(id: u64) -> State {
+        State::Refining {
+            id,
+            owner: ":1.7".into(),
+        }
+    }
+
+    fn start(id: u64) -> Event {
+        Event::Start {
+            id,
+            owner: ":1.7".into(),
+            context: context(),
+        }
+    }
+
+    fn candidates(id: u64, list: &[&str]) -> Action {
+        Action::Emit {
+            to: ":1.7".into(),
+            id,
+            signal: Signal::Candidates(list.iter().map(|s| s.to_string()).collect()),
         }
     }
 
     #[test]
     fn start_opens_the_capture_and_a_new_start_discards_the_previous_session() {
-        let (state, actions) = step(
-            State::Idle,
-            Event::Start {
-                id: 1,
-                owner: ":1.7".into(),
-            },
-        );
+        let (state, actions) = step(State::Idle, start(1));
         assert_eq!(state, recording(1));
         assert_eq!(actions, vec![Action::OpenCapture]);
 
-        let (state, actions) = step(
-            state,
-            Event::Start {
-                id: 2,
-                owner: ":1.7".into(),
-            },
-        );
+        let (state, actions) = step(state, start(2));
         assert_eq!(state, recording(2));
         assert_eq!(actions, vec![Action::DropCapture, Action::OpenCapture]);
 
-        let (state, actions) = step(
-            transcribing(2),
-            Event::Start {
-                id: 3,
-                owner: ":1.7".into(),
-            },
-        );
+        let (state, actions) = step(transcribing(2), start(3));
         assert_eq!(state, recording(3));
         assert_eq!(
             actions,
@@ -260,9 +345,17 @@ mod tests {
                 id: 9,
                 outcome: Ok(vec!["x".into()]),
             },
+            Event::Refined {
+                id: 9,
+                outcome: Ok(vec!["x".into()]),
+            },
         ] {
             assert_eq!(step(recording(1), event.clone()), (recording(1), vec![]));
-            assert_eq!(step(transcribing(1), event), (transcribing(1), vec![]));
+            assert_eq!(
+                step(transcribing(1), event.clone()),
+                (transcribing(1), vec![])
+            );
+            assert_eq!(step(refining(1), event), (refining(1), vec![]));
         }
         assert_eq!(
             step(State::Idle, Event::Stop { id: 1 }),
@@ -315,6 +408,94 @@ mod tests {
                 id: 1,
                 signal: Signal::Failed("boom".into())
             }]
+        );
+    }
+
+    #[test]
+    fn a_transcript_is_emitted_at_once_and_the_llm_is_asked_with_the_context() {
+        let (state, actions) = step(
+            transcribing(1),
+            Event::Finished {
+                id: 1,
+                outcome: Ok(vec!["raw".into()]),
+            },
+        );
+        assert_eq!(state, refining(1));
+        assert_eq!(
+            actions,
+            vec![
+                candidates(1, &["raw"]),
+                Action::BeginRefinement {
+                    raw: "raw".into(),
+                    context: context()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refinement_is_emitted_as_a_further_candidates_signal() {
+        let (state, actions) = step(
+            refining(1),
+            Event::Refined {
+                id: 1,
+                outcome: Ok(vec!["fixed".into(), "alt".into()]),
+            },
+        );
+        assert_eq!(state, State::Idle);
+        assert_eq!(actions, vec![candidates(1, &["fixed", "alt"])]);
+    }
+
+    #[test]
+    fn an_empty_or_failed_refinement_emits_nothing_more() {
+        for outcome in [Ok(vec![]), Err("timed out".into())] {
+            assert_eq!(
+                step(refining(1), Event::Refined { id: 1, outcome }),
+                (State::Idle, vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_and_a_new_start_drop_the_llm_request() {
+        assert_eq!(
+            step(refining(1), Event::Cancel { id: 1 }),
+            (State::Idle, vec![Action::AbortRefinement])
+        );
+        assert_eq!(
+            step(refining(1), start(2)),
+            (
+                recording(2),
+                vec![Action::AbortRefinement, Action::OpenCapture]
+            )
+        );
+        let (state, _) = step(refining(1), Event::Cancel { id: 1 });
+        assert_eq!(
+            step(
+                state,
+                Event::Refined {
+                    id: 1,
+                    outcome: Ok(vec!["late".into()])
+                }
+            ),
+            (State::Idle, vec![])
+        );
+    }
+
+    #[test]
+    fn stop_and_the_limit_do_nothing_while_refining() {
+        assert_eq!(
+            step(refining(1), Event::Stop { id: 1 }),
+            (refining(1), vec![])
+        );
+    }
+
+    #[test]
+    fn the_context_never_shows_in_debug_output() {
+        let text = format!("{:?}", recording(1));
+        assert!(
+            !text.contains("before") && !text.contains("after"),
+            "{text}"
         );
     }
 
