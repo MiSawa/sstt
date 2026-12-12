@@ -118,14 +118,18 @@
             {
               category = "daemon";
               name = "daemon-worker";
-              help = "fetch speech.cpp model NAME, write $SSTT_CONFIG_DIR/worker.toml for it and run the daemon on that worker (extra arguments go to `run`, e.g. --wav FILE; `language` is sent when the model takes it, LANGUAGE=ja)";
+              help = "fetch speech.cpp models NAME... (a comma-separated list, e.g. haas-ja-v1.0,cohere-transcribe-2.0), write $SSTT_CONFIG_DIR/worker.toml with a worker for each, in that order, and run the daemon on them (extra arguments go to `run`, e.g. --wav FILE; `language` is sent when the model takes it, LANGUAGE=ja)";
               command = ''
                 export SPEECH_MODEL_DIR="$SSTT_CACHE_DIR/speech.cpp/models"
-                name="$1"; shift
-                model=$(speech pull "$name")
+                IFS=, read -ra names <<< "$1"; shift
                 mkdir -p "$SSTT_CONFIG_DIR"
-                printf '[[stt]]\nname = "%s"\ntype = "worker"\nmodel = "%s"\n[stt.options]\nlanguage = "%s"\n' \
-                  "$name" "$model" "''${LANGUAGE:-auto}" > "$SSTT_CONFIG_DIR/worker.toml"
+                : > "$SSTT_CONFIG_DIR/worker.toml.tmp"
+                for name in "''${names[@]}"; do
+                  model=$(speech pull "$name")
+                  printf '[[stt]]\nname = "%s"\ntype = "worker"\nmodel = "%s"\n[stt.options]\nlanguage = "%s"\n\n' \
+                    "$name" "$model" "''${LANGUAGE:-auto}" >> "$SSTT_CONFIG_DIR/worker.toml.tmp"
+                done
+                mv "$SSTT_CONFIG_DIR/worker.toml.tmp" "$SSTT_CONFIG_DIR/worker.toml"
                 cargo run --manifest-path "$PRJ_ROOT/Cargo.toml" -p sstt-daemon -- --config "$SSTT_CONFIG_DIR/worker.toml" run "$@"
               '';
             }
@@ -142,11 +146,11 @@
             {
               category = "run";
               name = "sstt-run";
-              help = "build the addon, run the daemon on speech.cpp model NAME (default: haas-ja-v1.0; LANGUAGE as in daemon-worker) and fcitx5 with the addon; on exit stop the daemon and restore your fcitx5";
+              help = "build the addon, run the daemon on speech.cpp models NAME,... (default: haas-ja-v1.0,cohere-transcribe-2.0; as in daemon-worker) and fcitx5 with the addon; on exit stop the daemon and restore your fcitx5";
               command = ''
                 set -euo pipefail
                 addon-build
-                setsid daemon-worker "''${1:-haas-ja-v1.0}" &
+                setsid daemon-worker "''${1:-haas-ja-v1.0,cohere-transcribe-2.0}" &
                 daemon=$!
                 cleanup() {
                   trap - EXIT INT TERM
