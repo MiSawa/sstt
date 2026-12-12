@@ -212,7 +212,8 @@
             }
           ];
           devshell.packages = [
-            self'.packages.speech-cpp
+            # The Vulkan build runs on the CPU where no Vulkan driver is found.
+            self'.packages.speech-cpp-vulkan
           ]
           ++ builtins.attrValues {
             inherit (pkgs)
