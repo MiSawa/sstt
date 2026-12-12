@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use anyhow::Result;
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -11,8 +11,10 @@ use zbus::{Connection, OwnedVariant, interface, message::Header};
 
 use crate::{
     audio::{Recorder, Source, has_speech},
-    config, llm,
-    session::{Action, Context, Event, Kind, Selection, Signal, State, step},
+    config::{self, SttEntry},
+    llm,
+    scores::Store,
+    session::{Action, Audio, Context, Event, Heard, Kind, Selection, Signal, State, step},
     stt::Transcriber,
     worker::{Job, Stop},
 };
@@ -51,7 +53,13 @@ fn context_of(context: &HashMap<String, OwnedVariant>) -> Context {
 }
 
 pub struct Interface {
-    events: mpsc::UnboundedSender<Event>,
+    inbox: mpsc::UnboundedSender<Input>,
+}
+
+impl Interface {
+    fn event(&self, event: Event) {
+        let _ = self.inbox.send(Input::Event(event));
+    }
 }
 
 #[interface(name = "dev.sstt.Daemon1")]
@@ -63,7 +71,7 @@ impl Interface {
         #[zbus(header)] header: Header<'_>,
     ) {
         let owner = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        let _ = self.events.send(Event::Start {
+        let _ = self.inbox.send(Input::Start {
             id: session,
             owner,
             kind: kind_of(&context),
@@ -71,52 +79,80 @@ impl Interface {
     }
 
     async fn stop(&self, session: u64) {
-        let _ = self.events.send(Event::Stop { id: session });
+        self.event(Event::Stop { id: session });
     }
 
     async fn cancel(&self, session: u64) {
-        let _ = self.events.send(Event::Cancel { id: session });
+        self.event(Event::Cancel { id: session });
     }
+
+    async fn more(&self, session: u64) {
+        self.event(Event::More { id: session });
+    }
+
+    async fn choose(&self, session: u64, index: u32) {
+        self.event(Event::Choose {
+            id: session,
+            index: index as usize,
+        });
+    }
+}
+
+/// What the loop is told; a start needs the order of the transcriptions, which only the loop can compute.
+pub enum Input {
+    Start { id: u64, owner: String, kind: Kind },
+    Event(Event),
+}
+
+struct Running {
+    name: String,
+    job: Job,
+    task: JoinHandle<()>,
 }
 
 pub async fn serve(
     source: Source,
-    transcriber: Transcriber,
+    entries: Vec<SttEntry>,
+    transcribers: HashMap<String, Transcriber>,
+    mut scores: Store,
     refiner: Option<llm::Client>,
     rewriter: Option<llm::Client>,
     limits: config::Recording,
 ) -> Result<()> {
-    let (events, mut inbox) = mpsc::unbounded_channel();
+    let (inbox_tx, mut inbox) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()
         .name(NAME)
         .serve_at(
             PATH,
             Interface {
-                events: events.clone(),
+                inbox: inbox_tx.clone(),
             },
         )
         .build()
         .await?;
     log::info!("serving {NAME} at {PATH}");
 
-    let transcriber = Arc::new(transcriber);
+    let events = Events(inbox_tx);
+    let transcribers: HashMap<_, _> = transcribers
+        .into_iter()
+        .map(|(name, transcriber)| (name, Arc::new(transcriber)))
+        .collect();
     let refiner = refiner.map(Arc::new);
     let rewriter = rewriter.map(Arc::new);
     let mut state = State::Idle;
     let mut capture: Option<Recorder> = None;
-    let mut transcription: Option<JoinHandle<()>> = None;
+    let mut transcriptions: Vec<Running> = vec![];
     let mut refinement: Option<JoinHandle<()>> = None;
     let mut recording_since = Instant::now();
     let mut watchdog = tokio::time::interval(WATCHDOG_PERIOD);
 
-    let mut transcribing_id = None;
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let mut ready = transcriber.ready();
+    let mut ready: Option<watch::Receiver<bool>> = None;
     loop {
-        let event = tokio::select! {
-            event = inbox.recv() => match event {
-                Some(event) => event,
+        let input = tokio::select! {
+            input = inbox.recv() => match input {
+                Some(input) => input,
                 None => break,
             },
             _ = sigterm.recv() => break,
@@ -125,9 +161,9 @@ pub async fn serve(
                 (State::Recording { id, .. }, Some(recorder)) => {
                     let id = *id;
                     if recording_since.elapsed().as_secs_f64() >= limits.max_seconds {
-                        Event::LimitReached { id }
+                        Input::Event(Event::LimitReached { id })
                     } else if recorder.silent_for(limits.silence_seconds) {
-                        Event::SilenceDetected { id }
+                        Input::Event(Event::SilenceDetected { id })
                     } else {
                         continue;
                     }
@@ -148,17 +184,27 @@ pub async fn serve(
                 continue;
             }
         };
-        let starting = matches!(event, Event::Start { .. });
-        if starting {
-            transcriber.want();
-        }
-        let (next, actions) = step(state.clone(), event);
-        let id = match &next {
-            State::Idle => 0,
-            State::Recording { id, .. }
-            | State::Transcribing { id, .. }
-            | State::Refining { id, .. } => *id,
+        let starting = matches!(input, Input::Start { .. });
+        let event = match input {
+            Input::Start { id, owner, kind } => {
+                let order = config::order(&entries, |name| scores.score(name));
+                let first = &transcribers[&order[0]];
+                first.want();
+                ready = first.ready();
+                if let Some(ready) = ready.as_mut() {
+                    ready.borrow_and_update();
+                }
+                Event::Start {
+                    id,
+                    owner,
+                    kind,
+                    order,
+                }
+            }
+            Input::Event(event) => event,
         };
+        let (next, actions) = step(state.clone(), event);
+        let id = session_id(&next);
         if next != state {
             log::debug!("{state:?} -> {next:?}");
         }
@@ -176,23 +222,20 @@ pub async fn serve(
                         capture = Some(recorder);
                         recording_since = Instant::now();
                     }
-                    Err(e) => {
-                        let _ = events.send(Event::CaptureFailed {
-                            id,
-                            message: format!("{e:#}"),
-                        });
-                    }
+                    Err(e) => events.send(Event::CaptureFailed {
+                        id,
+                        message: format!("{e:#}"),
+                    }),
                 },
                 Action::DropCapture => capture = None,
-                Action::AbortTranscription => {
-                    if let Some(task) = transcription.take() {
-                        task.abort();
-                    }
-                    if let Some(job) = transcribing_id.take() {
-                        transcriber.abort(job);
+                Action::AbortTranscriptions => {
+                    for running in transcriptions.drain(..) {
+                        running.task.abort();
+                        transcribers[&running.name].abort(running.job);
                     }
                 }
-                Action::BeginTranscription => {
+                Action::BeginTranscription { name } => {
+                    transcriptions.retain(|running| !running.task.is_finished());
                     let recorder = capture.take();
                     let before = match &state {
                         State::Transcribing {
@@ -201,21 +244,37 @@ pub async fn serve(
                         } => context.before.clone(),
                         _ => String::new(),
                     };
-                    transcribing_id = Some(id);
-                    let transcriber = transcriber.clone();
+                    let transcriber = transcribers[&name].clone();
                     let events = events.clone();
-                    transcription = Some(tokio::spawn(async move {
-                        let (outcome, cut_short) =
-                            match transcribe(id, recorder, &transcriber, &before).await {
-                                Ok((candidates, cut_short)) => (Ok(candidates), cut_short),
-                                Err(e) => (Err(format!("{e:#}")), false),
-                            };
-                        let _ = events.send(Event::Finished {
-                            id,
-                            outcome,
-                            cut_short,
+                    transcriptions.push(Running {
+                        name: name.clone(),
+                        job: id,
+                        task: tokio::spawn(async move {
+                            let outcome = first_heard(id, recorder, &transcriber, &before).await;
+                            events.heard(id, name, outcome);
+                        }),
+                    });
+                }
+                Action::BeginTranscriptions {
+                    names,
+                    audio,
+                    before,
+                } => {
+                    transcriptions.retain(|running| !running.task.is_finished());
+                    for name in names {
+                        let transcriber = transcribers[&name].clone();
+                        transcriber.want();
+                        let events = events.clone();
+                        let (audio, before) = (audio.clone(), before.clone());
+                        transcriptions.push(Running {
+                            name: name.clone(),
+                            job: id,
+                            task: tokio::spawn(async move {
+                                let outcome = transcribe(id, &transcriber, audio, &before).await;
+                                events.heard(id, name, outcome);
+                            }),
                         });
-                    }));
+                    }
                 }
                 Action::AbortRefinement => {
                     if let Some(task) = refinement.take() {
@@ -236,7 +295,7 @@ pub async fn serve(
                             log::warn!("refinement failed: {e:#}");
                         }
                         let outcome = outcome.map_err(|e| format!("{e:#}"));
-                        let _ = events.send(Event::Refined { id, outcome });
+                        events.send(Event::Refined { id, outcome });
                     }));
                 }
                 Action::BeginRewrite {
@@ -254,9 +313,10 @@ pub async fn serve(
                             log::warn!("rewrite failed: {e:#}");
                         }
                         let outcome = outcome.map_err(|e| format!("{e:#}"));
-                        let _ = events.send(Event::Refined { id, outcome });
+                        events.send(Event::Refined { id, outcome });
                     }));
                 }
+                Action::Learn { names } => scores.credit(&names),
                 Action::Emit { to, id, signal } => emit(&connection, &to, id, signal).await,
             }
         }
@@ -264,47 +324,94 @@ pub async fn serve(
             emit(&connection, &owner, id, Signal::Loading(true)).await;
         }
     }
-    drop(transcription);
-    transcriber.shutdown().await;
+    drop(transcriptions);
+    for transcriber in transcribers.values() {
+        transcriber.shutdown().await;
+    }
     log::info!("stopped");
     Ok(())
 }
 
-async fn transcribe(
+#[derive(Clone)]
+struct Events(mpsc::UnboundedSender<Input>);
+
+impl Events {
+    fn send(&self, event: Event) {
+        let _ = self.0.send(Input::Event(event));
+    }
+
+    fn heard(&self, id: u64, name: String, outcome: Result<Heard>) {
+        if let Err(e) = &outcome {
+            log::warn!("the transcription {name} failed: {e:#}");
+        }
+        self.send(Event::Heard {
+            id,
+            name,
+            outcome: outcome.map_err(|e| format!("{e:#}")),
+        });
+    }
+}
+
+/// The first transcription reads the recording to its end, and nothing heard is a result with no text.
+async fn first_heard(
     job: Job,
     recorder: Option<Recorder>,
     transcriber: &Transcriber,
     before: &str,
-) -> Result<(Vec<String>, bool)> {
+) -> Result<Heard> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
-    if !has_speech(&samples) {
-        return Ok((vec![], false));
+    let audio = Audio(samples.into());
+    if !has_speech(&audio.0) {
+        return Ok(Heard {
+            text: String::new(),
+            cut_short: false,
+            audio,
+        });
     }
-    let heard = transcriber.transcribe(job, samples, before).await?;
-    let cut_short = heard.stop != Stop::Complete;
+    transcribe(job, transcriber, audio, before).await
+}
+
+async fn transcribe(
+    job: Job,
+    transcriber: &Transcriber,
+    audio: Audio,
+    before: &str,
+) -> Result<Heard> {
+    let transcript = transcriber
+        .transcribe(job, audio.0.to_vec(), before)
+        .await?;
+    let cut_short = transcript.stop != Stop::Complete;
     if cut_short {
-        log::warn!("the transcription was cut short ({:?})", heard.stop);
+        log::warn!("the transcription was cut short ({:?})", transcript.stop);
     }
-    let candidates = if heard.text.is_empty() {
-        vec![]
-    } else {
-        vec![heard.text]
-    };
-    Ok((candidates, cut_short))
+    Ok(Heard {
+        text: transcript.text,
+        cut_short,
+        audio,
+    })
+}
+
+fn session_id(state: &State) -> u64 {
+    match state {
+        State::Idle => 0,
+        State::Recording { id, .. }
+        | State::Transcribing { id, .. }
+        | State::Rewriting { id, .. } => *id,
+        State::Choosing(choosing) => choosing.id,
+    }
 }
 
 fn session(state: &State) -> Option<(u64, String)> {
     match state {
-        State::Idle => None,
         State::Recording { id, owner, .. } | State::Transcribing { id, owner, .. } => {
             Some((*id, owner.clone()))
         }
-        State::Refining { .. } => None,
+        State::Idle | State::Rewriting { .. } | State::Choosing(_) => None,
     }
 }
 
-fn is_ready(ready: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+fn is_ready(ready: &Option<watch::Receiver<bool>>) -> bool {
     ready.as_ref().is_none_or(|r| *r.borrow())
 }
 
@@ -328,6 +435,11 @@ async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
         Signal::Candidates(candidates) => {
             connection
                 .emit_signal(Some(to), PATH, NAME, "Candidates", &(id, candidates))
+                .await
+        }
+        Signal::Pending(count) => {
+            connection
+                .emit_signal(Some(to), PATH, NAME, "Pending", &(id, count as u32))
                 .await
         }
         Signal::Notice(message) => {

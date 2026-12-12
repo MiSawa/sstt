@@ -32,6 +32,7 @@ pub const CAP: f64 = 14.0;
 
 /// From a state where one transcription has always won, another needs this many commits in a row to come first,
 /// and one fewer never does.
+#[cfg(test)]
 pub const FLIP_COMMITS: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -41,12 +42,12 @@ struct Entry {
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub struct Scores {
+struct Scores {
     entries: BTreeMap<String, Entry>,
 }
 
 impl Scores {
-    pub fn score(&self, name: &str) -> f64 {
+    fn score(&self, name: &str) -> f64 {
         self.entries.get(name).map_or(0.0, |e| e.score)
     }
 
@@ -125,7 +126,33 @@ impl Scores {
     }
 }
 
-pub fn now() -> u64 {
+/// The scores and the file they are kept in; every commit is saved at once.
+pub struct Store {
+    scores: Scores,
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn load(path: PathBuf) -> Self {
+        Self {
+            scores: Scores::load(&path),
+            path,
+        }
+    }
+
+    pub fn score(&self, name: &str) -> f64 {
+        self.scores.score(name)
+    }
+
+    pub fn credit(&mut self, names: &[String]) {
+        self.scores.credit(names, now());
+        if let Err(e) = self.scores.save(&self.path) {
+            log::warn!("saving {} failed: {e}", self.path.display());
+        }
+    }
+}
+
+fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
