@@ -101,6 +101,7 @@
             environment.systemPackages = [
               pkgs.gnome-text-editor
               pkgs.foot
+              pkgs.featherpad
               pkgs.gnomeExtensions.kimpanel
             ];
 

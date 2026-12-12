@@ -1165,6 +1165,41 @@ try:
         machine.send_key("esc")
         time.sleep(0.5)
 
+    with subtest("in FeatherPad a drag is rewritten, and a click after a drag refuses the rewrite"):
+        clear_document()
+        set_llm("ok")
+        machine.succeed(as_alice("WAYLAND_DISPLAY=wayland-0 setsid featherpad >/dev/null 2>&1 &"))
+        retry(lambda _: "Untitled" in titles(), 90)
+        activate("Untitled")
+        machine.send_chars("alpha Quartz zebra beta")
+        time.sleep(0.5)
+        drag_over("Quartz")
+        time.sleep(0.5)
+        requests = len(mock_requests().splitlines())
+        c = count("1 candidate(s), window")
+        dictate(jfk_head, 800, "f9")
+        wait_log("1 candidate(s), window", c, "rewrite over a drag in FeatherPad", 900)
+        sent = rewrites_sent(requests)
+        assert len(sent) == 1 and "<selection>Quartz</selection>" in sent[0]["messages"][-1]["content"], sent
+        machine.send_key("esc")
+        # OCR misses the highlighted word, so the selection is dropped before the next drag.
+        machine.send_key("end")
+        time.sleep(0.5)
+        # Qt keeps the dragged text in PRIMARY after a click removes the selection.
+        drag_over("Quartz")
+        click_on("beta")
+        time.sleep(0.5)
+        shown = count("aux: 書き換えるには")
+        started = count("-> Recording")
+        hold_f8(800, "f9")
+        retry(lambda _: count("aux: 書き換えるには") > shown or count("-> Recording") > started, 30)
+        assert count("-> Recording") == started, "the stale PRIMARY from the drag was rewritten after the click"
+        assert count("aux: 書き換えるには") > shown
+        machine.succeed(as_alice("pkill -f featherpad"))
+        retry(lambda _: "Untitled" not in titles(), 60)
+        retry(focus_editor, 120)
+        machine.sleep(2)
+
     with subtest("the mock got the selection and the instruction, and the journal holds neither"):
         sent = [json.loads(line) for line in mock_requests().splitlines()]
         models = {
