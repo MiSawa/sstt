@@ -545,6 +545,43 @@ mod tests {
     }
 
     #[test]
+    fn a_final_submitted_while_a_reading_is_busy_waits_and_runs_next_without_a_kill() {
+        const READING: Job = (1 << 63) | 1;
+        const FINAL: Job = 7;
+        let (state, actions) = run(busy(READING, false, None), Event::Submit(FINAL));
+        assert_eq!(state, busy(READING, false, Some(FINAL)));
+        assert_eq!(actions, vec![]);
+        let (state, actions) = run(
+            state,
+            Event::Finished {
+                job: READING,
+                outcome: Ok("text".into()),
+            },
+        );
+        assert_eq!(state, busy(FINAL, false, None));
+        assert_eq!(
+            actions,
+            vec![
+                Action::Reply {
+                    job: READING,
+                    outcome: Ok("text".into())
+                },
+                Action::Send(FINAL)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_final_replaces_a_reading_that_waits_and_cancels_nothing() {
+        const READING: Job = (1 << 63) | 2;
+        let (state, actions) = run(busy(5, false, Some(READING)), Event::Submit(7));
+        assert_eq!(state, busy(5, false, Some(7)));
+        assert_eq!(
+            actions,
+            vec![reply(READING, "superseded by a newer request")]
+        );
+    }
+    #[test]
     fn cancel_asks_the_worker_and_arms_the_grace_timer() {
         assert_eq!(
             run(busy(1, false, None), Event::Abort(1)),
