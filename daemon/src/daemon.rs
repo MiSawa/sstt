@@ -437,6 +437,11 @@ async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
                 .emit_signal(Some(to), PATH, NAME, "Candidates", &(id, candidates))
                 .await
         }
+        Signal::Label(index, label) => {
+            connection
+                .emit_signal(Some(to), PATH, NAME, "Label", &(id, index as u32, label))
+                .await
+        }
         Signal::Pending(count) => {
             connection
                 .emit_signal(Some(to), PATH, NAME, "Pending", &(id, count as u32))

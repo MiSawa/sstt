@@ -43,17 +43,61 @@ pub enum Kind {
     Rewrite(Selection),
 }
 
-/// A text shown to the user and the transcriptions that gave it.
+/// A text shown to the user, the transcriptions that heard it and the
+/// transcription the LLM refined it from.
 #[derive(Clone, PartialEq)]
 pub struct Candidate {
     pub text: String,
-    pub sources: Vec<String>,
+    pub heard_by: Vec<String>,
+    pub refined_from: Option<String>,
+}
+
+impl Candidate {
+    fn heard(text: String, name: String) -> Self {
+        Candidate {
+            text,
+            heard_by: vec![name],
+            refined_from: None,
+        }
+    }
+
+    fn refined(text: String, from: String) -> Self {
+        Candidate {
+            text,
+            heard_by: vec![],
+            refined_from: Some(from),
+        }
+    }
+
+    fn sources(&self) -> Vec<String> {
+        let mut names = self.heard_by.clone();
+        if let Some(from) = &self.refined_from
+            && !names.contains(from)
+        {
+            names.push(from.clone());
+        }
+        names
+    }
 }
 
 impl fmt::Debug for Candidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Candidate(.., {:?})", self.sources)
+        write!(
+            f,
+            "Candidate(.., {:?}, {:?})",
+            self.heard_by, self.refined_from
+        )
     }
+}
+
+/// The names of what gave the candidate, as shown next to it.
+fn label(candidate: &Candidate) -> String {
+    let mut parts = vec![];
+    if let Some(from) = &candidate.refined_from {
+        parts.push(format!("LLM（{from}）"));
+    }
+    parts.extend(candidate.heard_by.iter().cloned());
+    parts.join(", ")
 }
 
 /// The transcriptions after the first.
@@ -164,7 +208,8 @@ pub enum Signal {
     Transcribing,
     Loading(bool),
     Instruction(String),
-    Candidates(Vec<String>),
+    Candidates(Vec<(String, String)>),
+    Label(usize, String),
     Pending(usize),
     Notice(String),
     Failed(String),
@@ -321,7 +366,7 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
             let chosen = choosing.candidates.get(index);
             if let Some(candidate) = chosen.filter(|_| choosing.heard >= 2) {
                 actions.push(Action::Learn {
-                    names: candidate.sources.clone(),
+                    names: candidate.sources(),
                 });
             }
             (State::Idle, actions)
@@ -359,7 +404,7 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
                     let mut actions = vec![emit(
                         &owner,
                         id,
-                        Signal::Candidates(vec![heard.text.clone()]),
+                        Signal::Candidates(vec![(heard.text.clone(), order[0].clone())]),
                     )];
                     if heard.cut_short {
                         actions.push(emit(&owner, id, Signal::Notice(CUT_SHORT.into())));
@@ -373,10 +418,7 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
                         owner,
                         context,
                         audio: heard.audio,
-                        candidates: vec![Candidate {
-                            text: heard.text,
-                            sources: vec![order[0].clone()],
-                        }],
+                        candidates: vec![Candidate::heard(heard.text, order[0].clone())],
                         rest: Rest::NotAsked(order[1..].to_vec()),
                         heard: 1,
                         refining: true,
@@ -411,15 +453,13 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
         }
         (State::Choosing(mut choosing), Event::Refined { id, outcome }) if choosing.id == id => {
             choosing.refining = false;
-            let first = choosing.candidates[0].sources[0].clone();
+            let first = choosing.candidates[0].heard_by[0].clone();
             let mut added = vec![];
             for text in outcome.unwrap_or_default() {
                 if !choosing.candidates.iter().any(|c| c.text == text) {
-                    choosing.candidates.push(Candidate {
-                        text: text.clone(),
-                        sources: vec![first.clone()],
-                    });
-                    added.push(text);
+                    let candidate = Candidate::refined(text, first.clone());
+                    added.push((candidate.text.clone(), label(&candidate)));
+                    choosing.candidates.push(candidate);
                 }
             }
             let actions = if added.is_empty() {
@@ -431,7 +471,12 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
         }
         (State::Rewriting { id, owner }, Event::Refined { id: done, outcome }) if id == done => {
             let signal = match outcome {
-                Ok(candidates) if !candidates.is_empty() => Signal::Candidates(candidates),
+                Ok(candidates) if !candidates.is_empty() => Signal::Candidates(
+                    candidates
+                        .into_iter()
+                        .map(|text| (text, String::new()))
+                        .collect(),
+                ),
                 Ok(_) => Signal::Failed(EMPTY_REWRITE.into()),
                 Err(message) => Signal::Failed(message),
             };
@@ -460,22 +505,23 @@ fn rest_heard(
         Ok(heard) => {
             choosing.heard += 1;
             if !heard.text.is_empty() {
-                match choosing
+                let same = choosing
                     .candidates
-                    .iter_mut()
-                    .find(|c| c.text == heard.text)
-                {
-                    Some(same) => same.sources.push(name),
+                    .iter()
+                    .position(|c| c.text == heard.text);
+                match same {
+                    Some(at) => {
+                        choosing.candidates[at].heard_by.push(name);
+                        let text = label(&choosing.candidates[at]);
+                        actions.push(emit(&choosing.owner, id, Signal::Label(at, text)));
+                    }
                     None => {
                         actions.push(emit(
                             &choosing.owner,
                             id,
-                            Signal::Candidates(vec![heard.text.clone()]),
+                            Signal::Candidates(vec![(heard.text.clone(), name.clone())]),
                         ));
-                        choosing.candidates.push(Candidate {
-                            text: heard.text,
-                            sources: vec![name],
-                        });
+                        choosing.candidates.push(Candidate::heard(heard.text, name));
                     }
                 }
             }
@@ -576,7 +622,15 @@ mod tests {
                 .iter()
                 .map(|(text, sources)| Candidate {
                     text: text.to_string(),
-                    sources: sources.iter().map(|s| s.to_string()).collect(),
+                    heard_by: sources
+                        .iter()
+                        .filter(|s| !s.starts_with('~'))
+                        .map(|s| s.to_string())
+                        .collect(),
+                    refined_from: sources
+                        .iter()
+                        .find_map(|s| s.strip_prefix('~'))
+                        .map(|s| s.to_string()),
                 })
                 .collect(),
             rest,
@@ -630,11 +684,19 @@ mod tests {
         signal(id, Signal::Failed(message.into()))
     }
 
-    fn candidates(id: u64, list: &[&str]) -> Action {
+    fn candidates(id: u64, list: &[(&str, &str)]) -> Action {
         signal(
             id,
-            Signal::Candidates(list.iter().map(|s| s.to_string()).collect()),
+            Signal::Candidates(
+                list.iter()
+                    .map(|(text, label)| (text.to_string(), label.to_string()))
+                    .collect(),
+            ),
         )
+    }
+
+    fn label_of(id: u64, index: usize, label: &str) -> Action {
+        signal(id, Signal::Label(index, label.into()))
     }
 
     fn notice(id: u64, message: &str) -> Action {
@@ -788,7 +850,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                candidates(1, &["raw"]),
+                candidates(1, &[("raw", "a")]),
                 Action::BeginRefinement {
                     raw: "raw".into(),
                     context: context()
@@ -813,7 +875,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                candidates(1, &["raw"]),
+                candidates(1, &[("raw", "a")]),
                 notice(1, CUT_SHORT),
                 Action::BeginRefinement {
                     raw: "raw".into(),
@@ -856,13 +918,16 @@ mod tests {
             state,
             choosing_with(
                 1,
-                &[("raw", &["a"]), ("fixed", &["a"]), ("alt", &["a"])],
+                &[("raw", &["a"]), ("fixed", &["~a"]), ("alt", &["~a"])],
                 not_asked(&["b", "c"]),
                 1,
                 false
             )
         );
-        assert_eq!(actions, vec![candidates(1, &["fixed", "alt"])]);
+        assert_eq!(
+            actions,
+            vec![candidates(1, &[("fixed", "LLM（a）"), ("alt", "LLM（a）")])]
+        );
     }
 
     #[test]
@@ -879,13 +944,13 @@ mod tests {
             state,
             choosing_with(
                 1,
-                &[("raw", &["a"]), ("other", &["b"]), ("new", &["a"])],
+                &[("raw", &["a"]), ("other", &["b"]), ("new", &["~a"])],
                 running(&[]),
                 2,
                 false
             )
         );
-        assert_eq!(actions, vec![candidates(1, &["new"])]);
+        assert_eq!(actions, vec![candidates(1, &[("new", "LLM（a）")])]);
     }
 
     #[test]
@@ -1024,7 +1089,10 @@ mod tests {
                 true
             )
         );
-        assert_eq!(actions, vec![candidates(1, &["other"]), pending(1, 1)]);
+        assert_eq!(
+            actions,
+            vec![candidates(1, &[("other", "b")]), pending(1, 1)]
+        );
     }
 
     #[test]
@@ -1035,7 +1103,46 @@ mod tests {
             state,
             choosing_with(1, &[("raw", &["a", "c"])], running(&["b"]), 2, true)
         );
-        assert_eq!(actions, vec![pending(1, 1)]);
+        assert_eq!(actions, vec![label_of(1, 0, "a, c"), pending(1, 1)]);
+    }
+
+    #[test]
+    fn the_label_names_the_transcriptions_and_the_source_of_a_refinement() {
+        let candidate = |heard_by: &[&str], refined_from: Option<&str>| Candidate {
+            text: String::new(),
+            heard_by: heard_by.iter().map(|s| s.to_string()).collect(),
+            refined_from: refined_from.map(|s| s.to_string()),
+        };
+        assert_eq!(label(&candidate(&["haas"], None)), "haas");
+        assert_eq!(label(&candidate(&["haas", "cohere"], None)), "haas, cohere");
+        assert_eq!(label(&candidate(&[], Some("haas"))), "LLM（haas）");
+        assert_eq!(
+            label(&candidate(&["cohere"], Some("haas"))),
+            "LLM（haas）, cohere"
+        );
+    }
+
+    #[test]
+    fn a_rest_transcript_equal_to_a_refined_candidate_updates_its_label() {
+        let state = choosing_with(
+            1,
+            &[("raw", &["a"]), ("fixed", &["~a"])],
+            running(&["b"]),
+            1,
+            false,
+        );
+        let (state, actions) = step(state, heard(1, "b", "fixed"));
+        assert_eq!(
+            state,
+            choosing_with(
+                1,
+                &[("raw", &["a"]), ("fixed", &["b", "~a"])],
+                running(&[]),
+                2,
+                false
+            )
+        );
+        assert_eq!(actions, vec![label_of(1, 1, "LLM（a）, b"), pending(1, 0)]);
     }
 
     #[test]
@@ -1257,7 +1364,7 @@ mod tests {
     fn a_rewrite_result_is_emitted_as_candidates() {
         let (state, actions) = step(rewriting(1), refined(1, &["done"]));
         assert_eq!(state, State::Idle);
-        assert_eq!(actions, vec![candidates(1, &["done"])]);
+        assert_eq!(actions, vec![candidates(1, &[("done", "")])]);
     }
 
     #[test]
