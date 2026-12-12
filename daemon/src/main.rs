@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod daemon;
 mod glossary;
+mod interim;
 mod llm;
 mod scores;
 mod session;
