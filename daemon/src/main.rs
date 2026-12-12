@@ -55,7 +55,13 @@ async fn main() -> Result<()> {
     let config = config::load(&cli.config.unwrap_or_else(config::default_path))?;
     let glossary_file = config.glossary_file();
     let glossary = glossary::Glossary::new(glossary_file.clone());
-    let transcriber = stt::Transcriber::new(config.stt, glossary)?;
+    let first = config::order(&config.stt, |_| 0.0).swap_remove(0);
+    let entry = config
+        .stt
+        .iter()
+        .find(|e| e.name == first)
+        .expect("order returns configured names");
+    let transcriber = stt::Transcriber::new(entry.engine.clone(), glossary)?;
     match cli.command {
         Command::Run { wav } => {
             let source = wav.map_or(audio::Source::Mic, audio::Source::Wav);

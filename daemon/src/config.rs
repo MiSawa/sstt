@@ -1,7 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -172,13 +178,113 @@ impl Llm {
     }
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SttEntry {
+    pub name: String,
+    pub priority: i64,
+    pub engine: Stt,
+}
+
+#[derive(Deserialize)]
+struct RawEntry {
+    name: String,
+    #[serde(default)]
+    priority: i64,
+    #[serde(flatten)]
+    engine: Stt,
+}
+
+impl<'de> Deserialize<'de> for SttEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawEntry::deserialize(deserializer)?;
+        if raw.name.is_empty() {
+            return Err(D::Error::custom("[[stt]] の name が空です"));
+        }
+        Ok(Self {
+            name: raw.name,
+            priority: raw.priority,
+            engine: raw.engine,
+        })
+    }
+}
+
+impl Default for SttEntry {
+    fn default() -> Self {
+        Self {
+            name: "http".into(),
+            priority: 0,
+            engine: Stt::default(),
+        }
+    }
+}
+
+fn stt_entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SttEntry>, D::Error> {
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Vec<SttEntry>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("[[stt]] の配列")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+            Err(A::Error::custom(
+                "[stt] は [[stt]] の配列に替わりました。各要素に name を書いてください",
+            ))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries: Vec<SttEntry> = Vec::new();
+            while let Some(entry) = seq.next_element::<SttEntry>()? {
+                if entries.iter().any(|e| e.name == entry.name) {
+                    return Err(A::Error::custom(format!(
+                        "[[stt]] の name \"{}\" が重なっています",
+                        entry.name
+                    )));
+                }
+                entries.push(entry);
+            }
+            if entries.is_empty() {
+                return Err(A::Error::custom("[[stt]] が 1 つもありません"));
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_any(Entries)
+}
+
+/// Priority descending, then score descending, then the order in the config.
+pub fn order(entries: &[SttEntry], score: impl Fn(&str) -> f64) -> Vec<String> {
+    let mut ranked: Vec<_> = entries
+        .iter()
+        .map(|e| (e.priority, score(&e.name), &e.name))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+    ranked
+        .into_iter()
+        .map(|(_, _, name)| name.clone())
+        .collect()
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub glossary_file: Option<PathBuf>,
-    pub stt: Stt,
+    #[serde(deserialize_with = "stt_entries")]
+    pub stt: Vec<SttEntry>,
     pub recording: Recording,
     pub llm: Llm,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            glossary_file: None,
+            stt: vec![SttEntry::default()],
+            recording: Recording::default(),
+            llm: Llm::default(),
+        }
+    }
 }
 
 impl Config {
@@ -250,10 +356,10 @@ mod tests {
     #[test]
     fn http_section_overrides_and_missing_keys_keep_defaults() {
         let config = parse(
-            "[stt]\ntype = \"http\"\nbase_url = \"https://api.example/v1\"\napi_key_file = \"/run/key\"\n",
+            "[[stt]]\nname = \"x\"\ntype = \"http\"\nbase_url = \"https://api.example/v1\"\napi_key_file = \"/run/key\"\n",
         )
         .unwrap();
-        let Stt::Http(http) = config.stt else {
+        let Stt::Http(http) = config.stt[0].engine.clone() else {
             panic!("{:?}", config.stt)
         };
         assert_eq!(http.base_url, "https://api.example/v1");
@@ -264,8 +370,9 @@ mod tests {
 
     #[test]
     fn the_prompt_limit_is_a_setting_and_zero_is_allowed() {
-        let config = parse("[stt]\ntype = \"http\"\nprompt_max_bytes = 0\n").unwrap();
-        let Stt::Http(http) = config.stt else {
+        let config =
+            parse("[[stt]]\nname = \"x\"\ntype = \"http\"\nprompt_max_bytes = 0\n").unwrap();
+        let Stt::Http(http) = config.stt[0].engine.clone() else {
             panic!("{:?}", config.stt)
         };
         assert_eq!(http.prompt_max_bytes, 0);
@@ -274,10 +381,10 @@ mod tests {
     #[test]
     fn worker_section_takes_the_model_file_and_options() {
         let config = parse(
-            "[stt]\ntype = \"worker\"\nmodel = \"/m/haas.gguf\"\n[stt.options]\nlanguage = \"ja\"\nkeywords = \"Haas=ハース\"\n",
+            "[[stt]]\nname = \"x\"\ntype = \"worker\"\nmodel = \"/m/haas.gguf\"\n[stt.options]\nlanguage = \"ja\"\nkeywords = \"Haas=ハース\"\n",
         )
         .unwrap();
-        let Stt::Worker(worker) = config.stt else {
+        let Stt::Worker(worker) = config.stt[0].engine.clone() else {
             panic!("{:?}", config.stt)
         };
         assert_eq!(worker.command, "speech");
@@ -291,22 +398,25 @@ mod tests {
     #[test]
     fn the_load_time_and_idle_timeout_are_settings() {
         let config = parse(
-            "[stt]\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"first_use\"\nidle_timeout_secs = 0\n",
+            "[[stt]]\nname = \"x\"\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"first_use\"\nidle_timeout_secs = 0\n",
         )
         .unwrap();
-        let Stt::Worker(worker) = config.stt else {
+        let Stt::Worker(worker) = config.stt[0].engine.clone() else {
             panic!("{:?}", config.stt)
         };
         assert_eq!(worker.load, Load::FirstUse);
         assert_eq!(worker.idle_timeout_secs, 0);
         assert!(
-            parse("[stt]\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"never\"\n").is_err()
+            parse(
+                "[[stt]]\nname = \"x\"\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"never\"\n"
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn a_worker_without_a_model_file_is_refused() {
-        assert!(parse("[stt]\ntype = \"worker\"\n").is_err());
+        assert!(parse("[[stt]]\nname = \"x\"\ntype = \"worker\"\n").is_err());
     }
 
     #[test]
@@ -416,5 +526,96 @@ mod tests {
     #[test]
     fn empty_config_is_the_defaults() {
         assert_eq!(parse("").unwrap(), Config::default());
+    }
+
+    fn entries(text: &str) -> Vec<SttEntry> {
+        parse(text).unwrap().stt
+    }
+
+    #[test]
+    fn without_a_stt_key_there_is_one_http_entry() {
+        let entries = parse("").unwrap().stt;
+        assert_eq!(
+            entries,
+            vec![SttEntry {
+                name: "http".into(),
+                priority: 0,
+                engine: Stt::Http(Http::default()),
+            }]
+        );
+    }
+
+    #[test]
+    fn each_entry_has_a_name_a_priority_and_the_keys_of_its_engine() {
+        let list = entries(
+            "[[stt]]\nname = \"qwen\"\npriority = 2\ntype = \"worker\"\nmodel = \"/m.gguf\"\n[stt.options]\nlanguage = \"ja\"\n\n[[stt]]\nname = \"mock\"\ntype = \"http\"\nbase_url = \"http://h/v1\"\n",
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].name.as_str(), list[0].priority), ("qwen", 2));
+        let Stt::Worker(worker) = &list[0].engine else {
+            panic!("{:?}", list[0].engine)
+        };
+        assert_eq!(worker.options["language"], "ja");
+        assert_eq!((list[1].name.as_str(), list[1].priority), ("mock", 0));
+        assert!(matches!(list[1].engine, Stt::Http(_)));
+    }
+
+    #[test]
+    fn the_old_single_table_names_the_array_in_its_error() {
+        let error = parse("[stt]\ntype = \"http\"\n").unwrap_err();
+        assert!(format!("{error:#}").contains("[[stt]]"), "{error:#}");
+    }
+
+    #[test]
+    fn an_empty_array_a_missing_or_empty_name_and_a_duplicate_name_are_errors() {
+        assert!(parse("stt = []\n").is_err());
+        assert!(parse("[[stt]]\ntype = \"http\"\n").is_err());
+        assert!(parse("[[stt]]\nname = \"\"\ntype = \"http\"\n").is_err());
+        assert!(
+            parse(
+                "[[stt]]\nname = \"a\"\ntype = \"http\"\n[[stt]]\nname = \"a\"\ntype = \"http\"\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_worker_entry_is_an_error() {
+        assert!(
+            parse(
+                "[[stt]]\nname = \"x\"\ntype = \"worker\"\nmodel = \"/m.gguf\"\nmodle = \"/n\"\n"
+            )
+            .is_err()
+        );
+    }
+
+    fn entry(name: &str, priority: i64) -> SttEntry {
+        SttEntry {
+            name: name.into(),
+            priority,
+            engine: Stt::default(),
+        }
+    }
+
+    #[test]
+    fn order_is_priority_then_score_then_config_order() {
+        let list = [entry("a", 0), entry("b", 1), entry("c", 0), entry("d", 0)];
+        let score = |name: &str| match name {
+            "a" => 1.0,
+            "c" => 3.0,
+            "b" => 0.0,
+            _ => 3.0,
+        };
+        assert_eq!(order(&list, score), ["b", "c", "d", "a"]);
+        assert_eq!(order(&list, |_| 0.0), ["b", "a", "c", "d"]);
+    }
+
+    #[test]
+    fn a_high_score_never_passes_a_higher_priority() {
+        let list = [entry("low", 0), entry("high", 1)];
+        assert_eq!(
+            order(&list, |name| if name == "low" { 100.0 } else { 0.0 }),
+            ["high", "low"]
+        );
     }
 }
