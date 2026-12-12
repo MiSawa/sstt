@@ -27,6 +27,25 @@ def mock_requests():
     return machine.succeed("cat /tmp/mock-requests.jsonl 2>/dev/null || true")
 
 
+def set_rewrite_on_selection(on):
+    value = "True" if on else "False"
+    logged = f"rewrite_on_selection={'on' if on else 'off'}"
+    n = count(logged)
+    machine.succeed(
+        "cat > /tmp/set-option.sh <<'EOF'\n"
+        "gdbus call --session -d org.fcitx.Fcitx5 -o /controller"
+        " -m org.fcitx.Fcitx.Controller1.SetConfig"
+        ' "fcitx://config/addon/sstt" "<{\'$1\': <\'$2\'>}>"\n'
+        "EOF"
+    )
+    machine.succeed(as_alice(f"sh /tmp/set-option.sh RewriteOnSelection {value}"))
+    retry(lambda _: count(logged) > n, 30)
+
+
+def transcriptions_asked():
+    return len(machine.succeed("cat /tmp/mock-transcriptions.jsonl 2>/dev/null || true").splitlines())
+
+
 def rewrites_sent(since):
     sent = [json.loads(line) for line in mock_requests().splitlines()][since:]
     return [b for b in sent if "<instruction>" in b["messages"][-1]["content"]]
@@ -181,6 +200,40 @@ try:
         if got is not None:
             machine.send_key("esc")
         assert got is None, f"{got!r} was taken as the selection after Right"
+    with subtest("in Firefox Space asks for the other transcription and Enter commits it, and only its name is learned"):
+        machine.send_key("ctrl-a")
+        machine.send_key("delete")
+        set_rewrite_on_selection(False)
+        time.sleep(0.5)
+        scores_file = "/home/alice/.local/state/sstt/scores.json"
+        asked = transcriptions_asked()
+        shown = count("1 candidate(s)")
+        added = count("candidate added (total 2)")
+        mock_added = count("candidate added (total 3)")
+        machine.succeed("ln -sf " + jfk_head + " /tmp/sstt-input.wav")
+        machine.send_monitor_command("sendkey f8 800")
+        retry(lambda _: count("1 candidate(s)") > shown, 300)
+        retry(lambda _: count("candidate added (total 2)") > added, 60)
+        assert transcriptions_asked() == asked, "the other transcription ran before Space"
+        machine.send_key("spc")
+        retry(lambda _: count("candidate added (total 3)") > mock_added, 60)
+        assert transcriptions_asked() == asked + 1, "Space did not ask for exactly one more transcription"
+        machine.send_key("spc")
+        time.sleep(0.5)
+        machine.send_key("ret")
+        machine.wait_until_succeeds(f"grep -q mock {scores_file}", timeout=30)
+        raw = machine.succeed(f"cat {scores_file}")
+        machine.log(f"scores.json: {raw}")
+        scores = json.loads(raw)
+        assert scores["mock"]["score"] >= 1, scores
+        for name, entry in scores.items():
+            assert name in ("qwen", "mock"), scores
+            assert sorted(entry) == ["last_chosen", "score"], scores
+        for secret in ["ZQMOCKSTT", "fellow", "REFINED", "Americans"]:
+            assert secret not in raw, secret
+        assert "ZQMOCKSTT" not in journal()
+        set_rewrite_on_selection(True)
+
     close_app("firefox", "sstt page")
 
     with subtest("in gedit a selection made by Shift+Left is rewritten"):

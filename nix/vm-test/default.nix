@@ -15,7 +15,18 @@
       sstt = pkgs.callPackage ../lib/service.nix { };
       configFile = sstt.configFile {
         speech = self'.packages.speech-cpp;
-        model = self'.packages.model-qwen3-asr-0_6b;
+        defaultModel = self'.packages.model-qwen3-asr-0_6b;
+        stt = {
+          qwen = {
+            model = self'.packages.model-qwen3-asr-0_6b;
+            priority = 1;
+          };
+          mock = {
+            type = "http";
+            base_url = "http://127.0.0.1:8081/v1";
+            prompt_max_bytes = 0;
+          };
+        };
         settings = {
           recording.max_seconds = 5;
           llm.candidates = {
@@ -180,7 +191,10 @@
               systemd-cat -t fcitx5 ${config.i18n.inputMethod.package}/bin/fcitx5 --verbose=sstt=5 &
             '';
 
-            environment.systemPackages = [ pkgs.lswt ];
+            environment.systemPackages = [
+              pkgs.lswt
+              pkgs.glib
+            ];
           };
 
         testScript = testScript ./labwc.py;

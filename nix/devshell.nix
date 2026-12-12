@@ -39,6 +39,10 @@
               value = "sstt_daemon=debug";
             }
             {
+              name = "SSTT_STATE_DIR";
+              eval = "$PRJ_DATA_DIR/state";
+            }
+            {
               name = "SSTT_CACHE_DIR";
               eval = "$PRJ_DATA_DIR/cache";
             }
@@ -120,8 +124,8 @@
                 name="$1"; shift
                 model=$(speech pull "$name")
                 mkdir -p "$SSTT_CONFIG_DIR"
-                printf '[stt]\ntype = "worker"\nmodel = "%s"\n[stt.options]\nlanguage = "%s"\n' \
-                  "$model" "''${LANGUAGE:-auto}" > "$SSTT_CONFIG_DIR/worker.toml"
+                printf '[[stt]]\nname = "%s"\ntype = "worker"\nmodel = "%s"\n[stt.options]\nlanguage = "%s"\n' \
+                  "$name" "$model" "''${LANGUAGE:-auto}" > "$SSTT_CONFIG_DIR/worker.toml"
                 cargo run --manifest-path "$PRJ_ROOT/Cargo.toml" -p sstt-daemon -- --config "$SSTT_CONFIG_DIR/worker.toml" run "$@"
               '';
             }

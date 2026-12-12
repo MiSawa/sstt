@@ -13,9 +13,9 @@
       sources = pkgs.callPackage ./_sources/generated.nix { };
       models = import ./drv/models.nix { inherit sources; };
       configFile = service.configFile {
-        inherit (cfg) settings;
+        inherit (cfg) settings stt;
         inherit (cfg.packages) speech;
-        inherit (cfg) model;
+        defaultModel = models.haas-ja;
       };
       unit = service.service {
         daemon = cfg.packages.daemon;
@@ -46,22 +46,37 @@
           };
         };
 
-        model = lib.mkOption {
-          type = lib.types.either lib.types.package lib.types.path;
-          default = models.haas-ja;
-          defaultText = lib.literalExpression "Haas-ja-v1.0 (Q8_0), fetched by hash";
-          example = lib.literalExpression "pkgs.fetchurl { name = \"model.gguf\"; url = \"...\"; hash = \"...\"; }";
-          description = "A speech.cpp model file ending in .gguf.";
+        stt = lib.mkOption {
+          type = lib.types.attrsOf (pkgs.formats.toml { }).type;
+          default = {
+            haas-ja = { };
+          };
+          defaultText = lib.literalExpression "{ haas-ja = { }; }";
+          example = lib.literalExpression ''
+            {
+              haas-ja = {
+                priority = 1;
+                options.language = "ja";
+              };
+              qwen = {
+                model = pkgs.fetchurl { name = "model.gguf"; url = "..."; hash = "..."; };
+              };
+              server = {
+                type = "http";
+                base_url = "http://127.0.0.1:8080/v1";
+              };
+            }
+          '';
+          description = "The transcriptions, each a `[[stt]]` table of the daemon's config.toml named by its attribute name; the daemon runs the first one at the end of a recording and the others when the user first asks for the next candidate. An entry without `type`, or with `type = \"worker\"`, runs speech.cpp's `speech worker` and takes a `model` ending in .gguf, Haas-ja-v1.0 (Q8_0) fetched by hash when it has none. Entries of equal `priority` (larger first, default 0) are ordered by what the user commits, and by name until then.";
         };
 
         settings = lib.mkOption {
           type = (pkgs.formats.toml { }).type;
           default = { };
           example = {
-            stt.options.language = "ja";
             recording.max_seconds = 60;
           };
-          description = "Merged over the daemon's config.toml, which has `[stt]` set to the worker, the model and speech.";
+          description = "Merged over the daemon's config.toml, which has `[[stt]]` set from `stt`. It must not have its own `stt`.";
         };
       };
 

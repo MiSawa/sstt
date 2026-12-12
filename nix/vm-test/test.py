@@ -176,6 +176,10 @@ def mock_requests():
     return machine.succeed("cat /tmp/mock-requests.jsonl 2>/dev/null || true")
 
 
+def transcriptions_asked():
+    return len(machine.succeed("cat /tmp/mock-transcriptions.jsonl 2>/dev/null || true").splitlines())
+
+
 def pointer_events(*events):
     qmp = machine.qmp_client
     assert qmp is not None
@@ -545,6 +549,40 @@ try:
         text = saved_text()
         machine.log(f"file content: {text!r}")
         assert text.strip() == "REFINED fellow Americans", text
+
+    with subtest("Space asks for the other transcription, which is appended and chosen; the state file holds no text"):
+        clear_document()
+        set_llm("ok")
+        scores_file = "/home/alice/.local/state/sstt/scores.json"
+        asked = transcriptions_asked()
+        added = count("candidate added (total 2)")
+        mock_added = count("candidate added (total 3)")
+        c = count("1 candidate(s)")
+        dictate(jfk_head, 800)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
+        assert transcriptions_asked() == asked, "the other transcription ran before Space"
+        machine.send_key("spc")
+        wait_log("candidate added (total 3)", mock_added, "the other transcription appended", 60)
+        assert transcriptions_asked() == asked + 1, "Space did not ask for exactly one more transcription"
+        machine.send_key("spc")
+        time.sleep(0.5)
+        machine.send_key("ret")
+        time.sleep(0.5)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text.strip() == "ZQMOCKSTT other words", text
+        machine.wait_until_succeeds(f"grep -q mock {scores_file}", timeout=30)
+        raw = machine.succeed(f"cat {scores_file}")
+        machine.log(f"scores.json: {raw}")
+        scores = json.loads(raw)
+        assert "mock" in scores and scores["mock"]["score"] >= 1, scores
+        for name, entry in scores.items():
+            assert name in ("qwen", "mock"), scores
+            assert sorted(entry) == ["last_chosen", "score"], scores
+        for secret in ["ZQMOCKSTT", "fellow", "REFINED", "Americans"]:
+            assert secret not in raw, secret
 
     with subtest("Enter before the refinement arrives commits the raw transcript"):
         clear_document()
@@ -1307,7 +1345,7 @@ try:
         machine.log(f"models by rewrite: {models}")
         assert models == {True: {"mock-rewrite"}, False: {"mock"}}, models
         j = journal()
-        for secret in ["Quartz", "zebra", "fellow", "ZQREWRITE", "ZQLONG", "ZQTAIL", "keep me"]:
+        for secret in ["Quartz", "zebra", "fellow", "ZQMOCKSTT", "ZQREWRITE", "ZQLONG", "ZQTAIL", "keep me"]:
             assert secret not in j, secret
 
     machine.log("daemon and fcitx5 journal:\n" + journal())

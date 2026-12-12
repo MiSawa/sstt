@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MODE_FILE = "/tmp/mock-mode"
 REQUEST_LOG = "/tmp/mock-requests.jsonl"
 REPLY = "REFINED fellow Americans"
+TRANSCRIPTION_LOG = "/tmp/mock-transcriptions.jsonl"
+TRANSCRIPTION = "ZQMOCKSTT other words"
 REWRITE_REPLY = "ZQREWRITE"
 LONG_REWRITE_REPLY = "ZQLONG " + "0123456789 " * 12 + "\nZQTAIL"
 
@@ -25,6 +27,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/audio/transcriptions"):
+            with open(TRANSCRIPTION_LOG, "a") as f:
+                f.write(json.dumps({"path": self.path, "bytes": len(body)}) + "\n")
+            self.reply(200, "application/json", json.dumps({"text": TRANSCRIPTION}).encode())
+            return
         with open(REQUEST_LOG, "a") as f:
             f.write(body.decode() + "\n")
         current = mode()

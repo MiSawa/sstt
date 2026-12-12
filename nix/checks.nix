@@ -35,7 +35,7 @@
                 };
                 services.sstt = {
                   enable = true;
-                  settings.stt.options.language = "ja";
+                  stt.haas-ja.options.language = "ja";
                 };
               }
             ];
