@@ -834,7 +834,7 @@ try:
         assert saved_text().strip() == "alpha Quartz zebra beta", saved_text()
         set_llm("ok")
 
-    with subtest("a Ctrl+A selection over 1024 bytes is not read from PRIMARY and the rewrite is refused"):
+    with subtest("a Ctrl+A selection over 1024 bytes is read whole from PRIMARY"):
         clear_document()
         machine.send_chars("0123456789 abcdefghijklmnopqrstuvwxyz 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789\n")
         for _ in range(4):
@@ -848,13 +848,16 @@ try:
         assert len(text.encode()) > 1024, len(text.encode())
         machine.send_key("ctrl-a")
         time.sleep(0.5)
-        shown = count("aux: 書き換えるには")
-        started = count("-> Recording")
-        unread = count("PRIMARY could not be read as text")
-        hold_f8(800, "f9")
-        wait_log("aux: 書き換えるには", shown, "rewrite refused over a large selection", 30)
-        assert count("-> Recording") == started
-        assert count("PRIMARY could not be read as text") > unread
+        requests = len(mock_requests().splitlines())
+        c = count("1 candidate(s), window")
+        dictate(jfk_head, 800, "f9")
+        wait_log("1 candidate(s), window", c, "rewrite over a large selection", 900)
+        sent = rewrites_sent(requests)
+        assert len(sent) == 1, sent
+        got = re.findall(r"<selection>(.*?)</selection>", sent[0]["messages"][-1]["content"], re.S)
+        assert got and got[0].strip() == text.strip(), got
+        machine.send_key("esc")
+        time.sleep(0.5)
         save()
         assert saved_text() == text, saved_text()
 

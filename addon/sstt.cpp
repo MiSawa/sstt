@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fcitx-config/configuration.h>
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/capabilityflags.h>
@@ -25,14 +27,17 @@
 #include <fcitx/instance.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
+#include <iterator>
 #include <memory>
 #include <optional>
+#include <poll.h>
 #include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <dbus_public.h>
+#include <xcb/xcb.h>
 #include <xcb_public.h>
 
 namespace fcitx {
@@ -81,9 +86,11 @@ constexpr const char *kInterface = "dev.sstt.Daemon1";
 constexpr const char *kConfigFile = "conf/sstt.conf";
 constexpr uint64_t kCallTimeoutUsec = 5'000'000;
 constexpr uint64_t kAuxLifetimeUsec = 3'000'000;
-// How long before the last unreported caret move PRIMARY may have changed and
-// still be this field's selection.
+// How long before the last unreported caret move, or the last surrounding text
+// report, PRIMARY may have changed and still be this field's selection.
 constexpr uint64_t kPrimaryLeadUsec = 300'000;
+constexpr uint64_t kPrimaryReadUsec = 100'000;
+constexpr uint32_t kPrimaryMaxWords = 4 * 1024 * 1024;
 constexpr size_t kContextBeforeChars = 500;
 constexpr size_t kContextAfterChars = 200;
 constexpr size_t kCandidateHeadChars = 40;
@@ -125,6 +132,161 @@ struct Reported {
   unsigned int cursor;
   unsigned int anchor;
   bool operator==(const Reported &) const = default;
+};
+
+// What reading PRIMARY gave: its text, or why it is not used.
+struct PrimaryRead {
+  std::string text;
+  const char *refusal = nullptr;
+};
+
+// Reads PRIMARY at once on a connection of its own. fcitx5's xcb module reads
+// a selection only in the background and at most 1024 bytes of it, and its
+// event loop must not see these replies. A connection per read keeps a reply
+// that comes after the deadline from answering the next read.
+class PrimaryReader {
+public:
+  explicit PrimaryReader(const std::string &display)
+      : conn_(xcb_connect(display.c_str(), &screen_)),
+        deadline_(fcitx::now(CLOCK_MONOTONIC) + kPrimaryReadUsec) {}
+  ~PrimaryReader() { xcb_disconnect(conn_); }
+  PrimaryReader(const PrimaryReader &) = delete;
+  PrimaryReader &operator=(const PrimaryReader &) = delete;
+
+  PrimaryRead read() {
+    if (xcb_connection_has_error(conn_)) {
+      return {{}, "the X display could not be opened"};
+    }
+    if (!open()) {
+      return {{}, "the X display gave no screen"};
+    }
+    const auto targets = convert(atoms_.targets);
+    if (!targets) {
+      return {{}, refusal_};
+    }
+    bool utf8 = false, string = false, hint = false;
+    const auto *atoms = reinterpret_cast<const xcb_atom_t *>(targets->data());
+    for (size_t i = 0; i < targets->size() / sizeof(xcb_atom_t); ++i) {
+      utf8 = utf8 || atoms[i] == atoms_.utf8;
+      string = string || atoms[i] == XCB_ATOM_STRING;
+      hint = hint || (atoms_.hint != XCB_ATOM_NONE && atoms[i] == atoms_.hint);
+    }
+    if (!utf8 && !string) {
+      return {{}, "PRIMARY offers no text"};
+    }
+    // Password managers mark a secret this way; fcitx5's clipboard does the
+    // same check.
+    if (hint) {
+      const auto value = convert(atoms_.hint);
+      if (!value) {
+        return {{}, refusal_};
+      }
+      if (*value == "secret") {
+        return {{}, "PRIMARY holds a password"};
+      }
+    }
+    auto text = convert(utf8 ? atoms_.utf8 : xcb_atom_t{XCB_ATOM_STRING});
+    if (!text) {
+      return {{}, refusal_};
+    }
+    if (text->empty()) {
+      return {{}, "PRIMARY is empty"};
+    }
+    if (!fcitx::utf8::validate(*text)) {
+      return {{}, "PRIMARY is not UTF-8"};
+    }
+    return {std::move(*text), nullptr};
+  }
+
+private:
+  struct Atoms {
+    xcb_atom_t targets, utf8, incr, hint, property;
+  };
+
+  bool open() {
+    auto screens = xcb_setup_roots_iterator(xcb_get_setup(conn_));
+    for (int i = 0; i < screen_ && screens.rem; ++i) {
+      xcb_screen_next(&screens);
+    }
+    if (!screens.rem) {
+      return false;
+    }
+    window_ = xcb_generate_id(conn_);
+    xcb_create_window(conn_, XCB_COPY_FROM_PARENT, window_, screens.data->root,
+                      0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
+                      XCB_COPY_FROM_PARENT, 0, nullptr);
+    const char *names[] = {"TARGETS", "UTF8_STRING", "INCR",
+                           "x-kde-passwordManagerHint", "SSTT_PRIMARY"};
+    xcb_intern_atom_cookie_t cookies[std::size(names)];
+    for (size_t i = 0; i < std::size(names); ++i) {
+      cookies[i] = xcb_intern_atom(conn_, i == 3, strlen(names[i]), names[i]);
+    }
+    xcb_atom_t got[std::size(names)];
+    for (size_t i = 0; i < std::size(names); ++i) {
+      auto *reply = xcb_intern_atom_reply(conn_, cookies[i], nullptr);
+      got[i] = reply ? reply->atom : xcb_atom_t{XCB_ATOM_NONE};
+      free(reply);
+    }
+    atoms_ = {got[0], got[1], got[2], got[3], got[4]};
+    return true;
+  }
+
+  // The selection converted to target, or nothing with refusal_ set.
+  std::optional<std::string> convert(xcb_atom_t target) {
+    xcb_convert_selection(conn_, window_, XCB_ATOM_PRIMARY, target,
+                          atoms_.property, XCB_CURRENT_TIME);
+    xcb_flush(conn_);
+    auto *notify = waitForNotify();
+    if (!notify) {
+      refusal_ = "PRIMARY did not answer within 100 ms";
+      return std::nullopt;
+    }
+    const bool converted = notify->property != XCB_ATOM_NONE;
+    free(notify);
+    if (!converted) {
+      refusal_ = "PRIMARY could not be converted (its owner no longer offers "
+                 "the text)";
+      return std::nullopt;
+    }
+    auto *reply = xcb_get_property_reply(
+        conn_,
+        xcb_get_property(conn_, true, window_, atoms_.property,
+                         XCB_GET_PROPERTY_TYPE_ANY, 0, kPrimaryMaxWords),
+        nullptr);
+    if (!reply || reply->type == atoms_.incr || reply->bytes_after > 0) {
+      free(reply);
+      refusal_ = "PRIMARY is too large to read at once";
+      return std::nullopt;
+    }
+    std::string value(static_cast<const char *>(xcb_get_property_value(reply)),
+                      xcb_get_property_value_length(reply));
+    free(reply);
+    return value;
+  }
+
+  xcb_selection_notify_event_t *waitForNotify() {
+    for (;;) {
+      while (auto *event = xcb_poll_for_event(conn_)) {
+        if ((event->response_type & 0x7f) == XCB_SELECTION_NOTIFY) {
+          return reinterpret_cast<xcb_selection_notify_event_t *>(event);
+        }
+        free(event);
+      }
+      const auto now = fcitx::now(CLOCK_MONOTONIC);
+      if (xcb_connection_has_error(conn_) || now >= deadline_) {
+        return nullptr;
+      }
+      pollfd fd{xcb_get_file_descriptor(conn_), POLLIN, 0};
+      poll(&fd, 1, static_cast<int>((deadline_ - now + 999) / 1000));
+    }
+  }
+
+  int screen_ = 0;
+  xcb_connection_t *conn_;
+  uint64_t deadline_;
+  xcb_window_t window_ = XCB_NONE;
+  Atoms atoms_{};
+  const char *refusal_ = nullptr;
 };
 
 bool windowOnly(const Kind &kind) {
@@ -408,7 +570,7 @@ public:
     ic->commitString(text);
     distrust(ic, "the field has not reported its surrounding text since the "
                  "last commit");
-    forgetPrimary("PRIMARY has not changed since the last commit");
+    ignorePrimaryUntilChanged("PRIMARY has not changed since the last commit");
     return true;
   }
 
@@ -487,11 +649,12 @@ private:
       }
       event.filterAndAccept();
       held_ = holdOf(key);
-      if (rewriteKey && !selectionOf(ic)) {
+      const auto selection = selectionOf(ic);
+      if (rewriteKey && !selection) {
         showAux(ic, "書き換えるには、先に範囲を選んでください", true);
         return;
       }
-      startRecording(ic, rewriteKey);
+      startRecording(ic, rewriteKey, selection);
       return;
     }
 
@@ -593,21 +756,30 @@ private:
     surroundingUpdated_ = ic->watch();
     reportedSinceFocus_ = ic->watch();
     caretReported_ = caretReported_ || !echo;
+    if (!echo) {
+      reportedAt_ = fcitx::now(CLOCK_MONOTONIC);
+    }
+    if (surrounding.cursor() != surrounding.anchor()) {
+      boundsReported_ = ic->watch();
+    }
   }
 
   void onFocusIn(fcitx::InputContext *ic) {
     surroundingUpdated_ = {};
     reportedSinceFocus_ = {};
+    boundsReported_ = {};
     distrusted_ = "the field has not reported its surrounding text since focus";
-    forgetPrimary("PRIMARY has not changed since focus");
+    ignorePrimaryUntilChanged("PRIMARY has not changed since focus");
     caret_ = ic->cursorRect();
     caretReported_ = true;
     resetByPointer_ = false;
   }
 
   // GNOME Text Editor never reports a mouse or Ctrl+A selection as surrounding
-  // text, but GNOME hands it to the XWayland PRIMARY, which fcitx5's xcb
-  // module can read. Each change is read at once, so the hotkey need not wait.
+  // text, and GTK3 reports no selection bounds, but GNOME hands the selection
+  // to the XWayland PRIMARY. fcitx5's xcb module tells when it changes; it is
+  // read when it is needed, as gedit stops offering the text after a click
+  // without telling.
   void watchPrimary() {
     xcb_ = instance_->addonManager().addon("xcb", true);
     if (!xcb_) {
@@ -625,35 +797,17 @@ private:
           primaryWatch_ = xcb_->call<fcitx::IXCBModule::addSelection>(
               name, "PRIMARY", [this](xcb_atom_t) {
                 primaryChangedAt_ = fcitx::now(CLOCK_MONOTONIC);
-                readPrimary();
               });
           SSTT_DEBUG() << "watching PRIMARY on " << name;
-        });
-  }
-
-  void readPrimary() {
-    primary_.reset();
-    primaryMissing_ = "PRIMARY is still being read";
-    primaryRead_ = xcb_->call<fcitx::IXCBModule::convertSelection>(
-        xcbDisplay_, "PRIMARY", "",
-        [this](xcb_atom_t, const char *data, size_t length) {
-          if (!data) {
-            primaryMissing_ = "PRIMARY could not be read as text (fcitx5 reads "
-                              "at most 1024 bytes of a selection)";
-            return;
-          }
-          primary_ = std::string(data, length);
-          primaryMissing_ = "PRIMARY is empty";
         });
   }
 
   // PRIMARY is one for the whole desktop and may still hold text that this
   // field no longer selects, so only a change after focus and after our own
   // commit counts.
-  void forgetPrimary(const char *why) {
-    primary_.reset();
-    primaryRead_.reset();
-    primaryMissing_ = why;
+  void ignorePrimaryUntilChanged(const char *why) {
+    primaryIgnoredSince_ = fcitx::now(CLOCK_MONOTONIC);
+    primaryUnchanged_ = why;
   }
 
   void onCaret(fcitx::InputContext *ic) {
@@ -693,38 +847,39 @@ private:
 
   std::optional<Selection> selectionOf(fcitx::InputContext *ic) const {
     const auto &surrounding = ic->surroundingText();
-    const char *missing = nullptr;
     if (surroundingUpdated_.get() != ic) {
       // A drag changes PRIMARY just before its last caret move and a
       // double-click just after it. Qt and Chromium keep PRIMARY when a click
       // removes the selection, so a PRIMARY older than the last move is stale.
-      const bool fresh = primaryChangedAt_ + kPrimaryLeadUsec >= caretMovedAt_;
-      if (reportedSinceFocus_.get() == ic && primary_ && !primary_->empty() &&
-          fresh) {
-        SSTT_DEBUG() << "selection taken from PRIMARY (" << distrusted_ << ")";
-        return Selection{*primary_, false};
-      }
-      SSTT_DEBUG() << "no selection: " << distrusted_ << "; "
-                   << (reportedSinceFocus_.get() != ic
-                           ? "the field has never reported itself, so PRIMARY "
-                             "is not used"
-                       : !primary_ || primary_->empty()
-                           ? primaryMissing_
+      return primaryOf(ic, distrusted_,
+                       primaryChangedAt_ + kPrimaryLeadUsec >= caretMovedAt_
+                           ? nullptr
                            : "PRIMARY changed over 300 ms before the last "
                              "unreported caret move, so it is an old "
                              "selection");
+    }
+    const char *missing = nullptr;
+    if (!surrounding.isValid()) {
+      SSTT_DEBUG() << "no selection: the surrounding text is not valid";
       return std::nullopt;
     }
-    if (!surrounding.isValid()) {
-      missing = "the surrounding text is not valid";
-    } else if (surrounding.cursor() == surrounding.anchor()) {
+    if (surrounding.cursor() == surrounding.anchor()) {
       missing = "the cursor equals the anchor";
     } else if (surrounding.selectedText().empty()) {
       missing = "the selected text is empty";
     }
     if (missing) {
-      SSTT_DEBUG() << "no selection: " << missing;
-      return std::nullopt;
+      // GTK3 reports cursor and anchor at the same place over a selection, so
+      // PRIMARY counts if it changed after, or at most 300 ms before, the last
+      // report. Firefox reports a drag at its press and changes PRIMARY at
+      // the release.
+      return primaryOf(
+          ic, missing,
+          boundsReported_.get() == ic ? "the field reports its selection bounds"
+          : primaryChangedAt_ + kPrimaryLeadUsec < reportedAt_
+              ? "PRIMARY changed over 300 ms before the last surrounding text "
+                "report, so it is an old selection"
+              : nullptr);
     }
     auto text = surrounding.selectedText();
     const auto low = std::min(surrounding.cursor(), surrounding.anchor());
@@ -734,9 +889,30 @@ private:
                          high >= fcitx::utf8::length(surrounding.text())};
   }
 
-  void startRecording(fcitx::InputContext *ic, bool rewriteKey) {
+  // PRIMARY as this field's selection, read now. `why` says why the surrounding
+  // text gave none, `stale` why PRIMARY is too old, if it is.
+  std::optional<Selection> primaryOf(fcitx::InputContext *ic, const char *why,
+                                     const char *stale) const {
+    const char *unused = stale;
+    if (reportedSinceFocus_.get() != ic) {
+      unused = "the field has never reported itself, so PRIMARY is not used";
+    } else if (primaryChangedAt_ <= primaryIgnoredSince_) {
+      unused = primaryUnchanged_;
+    } else if (!unused) {
+      auto read = PrimaryReader(xcbDisplay_).read();
+      if (!read.refusal) {
+        SSTT_DEBUG() << "selection taken from PRIMARY (" << why << ")";
+        return Selection{std::move(read.text), false};
+      }
+      unused = read.refusal;
+    }
+    SSTT_DEBUG() << "no selection: " << why << "; " << unused;
+    return std::nullopt;
+  }
+
+  void startRecording(fcitx::InputContext *ic, bool rewriteKey,
+                      const std::optional<Selection> &selection) {
     const auto id = nextSession_++;
-    const auto selection = selectionOf(ic);
     Kind kind = Dictate{selection.has_value()};
     if (selection && (rewriteKey || *config_.rewriteOnSelection)) {
       kind = Rewrite{selection->text, selection->atEdge, ""};
@@ -1020,17 +1196,18 @@ private:
   bool caretReported_ = false;
   bool resetByPointer_ = false;
   fcitx::TrackableObjectReference<fcitx::InputContext> reportedSinceFocus_;
+  fcitx::TrackableObjectReference<fcitx::InputContext> boundsReported_;
   fcitx::AddonInstance *xcb_ = nullptr;
   std::string xcbDisplay_;
   std::unique_ptr<fcitx::HandlerTableEntry<fcitx::XCBConnectionCreated>>
       xcbCreated_;
   std::unique_ptr<fcitx::HandlerTableEntry<fcitx::XCBSelectionNotifyCallback>>
       primaryWatch_;
-  std::unique_ptr<fcitx::HandlerTableEntryBase> primaryRead_;
-  std::optional<std::string> primary_;
-  const char *primaryMissing_ = "PRIMARY has not changed since focus";
   uint64_t primaryChangedAt_ = 0;
+  uint64_t primaryIgnoredSince_ = 0;
+  const char *primaryUnchanged_ = "PRIMARY has not changed since focus";
   uint64_t caretMovedAt_ = 0;
+  uint64_t reportedAt_ = 0;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, noticeMatch_, transcribingMatch_, instructionMatch_,
       startSlot_, stopSlot_;
