@@ -37,6 +37,75 @@
           "/tmp/sstt-input.wav"
         ];
       };
+      # fcitx5 with the addon, Firefox, gedit, the LLM mock and the daemon, on every desktop under test.
+      common =
+        { pkgs, ... }:
+        {
+          imports = [ (pkgsOuter.path + "/nixos/tests/common/user-account.nix") ];
+
+          virtualisation = {
+            memorySize = 6144;
+            cores = 4;
+          };
+
+          i18n.inputMethod = {
+            enable = true;
+            type = "fcitx5";
+            fcitx5.addons = [ self'.packages.sstt-addon ];
+            fcitx5.waylandFrontend = true;
+            # The clipboard addon is off in the dotfiles; PRIMARY is read through the xcb module.
+            fcitx5.settings.globalOptions."Behavior/DisabledAddons"."0" = "clipboard";
+            fcitx5.settings.inputMethod = {
+              GroupOrder."0" = "Default";
+              "Groups/0" = {
+                Name = "Default";
+                "Default Layout" = "us";
+                DefaultIM = "keyboard-us";
+              };
+              "Groups/0/Items/0".Name = "keyboard-us";
+            };
+          };
+
+          environment.systemPackages = [ pkgs.gedit ];
+
+          programs.firefox = {
+            enable = true;
+            policies = {
+              DisableTelemetry = true;
+              DontCheckDefaultBrowser = true;
+              OverrideFirstRunPage = "";
+              OverridePostUpdatePage = "";
+            };
+            preferences = {
+              "datareporting.policy.dataSubmissionPolicyBypassNotification" = true;
+              "browser.aboutwelcome.enabled" = false;
+              "browser.startup.homepage_override.mstone" = "ignore";
+            };
+          };
+
+          systemd.services.mock-llm = {
+            wantedBy = [ "multi-user.target" ];
+            serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./mock-llm.py}";
+          };
+
+          systemd.user.services.sstt-daemon = {
+            inherit (unit) description;
+            environment = unit.environment // {
+              RUST_LOG = "sstt_daemon=debug";
+            };
+            wantedBy = [ "default.target" ];
+            serviceConfig = {
+              ExecStart = unit.execStart;
+              Restart = unit.restart;
+            };
+          };
+        };
+      testScript = file: ''
+        jfk = "${jfk}"
+        jfk_head = "${jfkHead}"
+        silence = "${silence}"
+        ${builtins.readFile file}
+      '';
     in
     {
       packages.vm-text-editor = pkgs.testers.runNixOSTest {
@@ -45,12 +114,7 @@
         nodes.machine =
           { pkgs, config, ... }:
           {
-            imports = [ (pkgsOuter.path + "/nixos/tests/common/user-account.nix") ];
-
-            virtualisation = {
-              memorySize = 6144;
-              cores = 4;
-            };
+            imports = [ common ];
 
             services.displayManager.gdm.enable = true;
             services.displayManager.autoLogin = {
@@ -68,24 +132,6 @@
               }
             ];
 
-            i18n.inputMethod = {
-              enable = true;
-              type = "fcitx5";
-              fcitx5.addons = [ self'.packages.sstt-addon ];
-              fcitx5.waylandFrontend = true;
-              # The clipboard addon is off in the dotfiles; PRIMARY is read through the xcb module.
-              fcitx5.settings.globalOptions."Behavior/DisabledAddons"."0" = "clipboard";
-              fcitx5.settings.inputMethod = {
-                GroupOrder."0" = "Default";
-                "Groups/0" = {
-                  Name = "Default";
-                  "Default Layout" = "us";
-                  DefaultIM = "keyboard-us";
-                };
-                "Groups/0/Items/0".Name = "keyboard-us";
-              };
-            };
-
             systemd.user.services."org.gnome.Shell@".serviceConfig.ExecStart = [
               ""
               "${pkgsOuter.gnome-shell}/bin/gnome-shell --unsafe-mode"
@@ -102,49 +148,42 @@
               pkgs.gnome-text-editor
               pkgs.foot
               pkgs.featherpad
-              pkgs.gedit
               pkgs.gnomeExtensions.kimpanel
             ];
-
-            programs.firefox = {
-              enable = true;
-              policies = {
-                DisableTelemetry = true;
-                DontCheckDefaultBrowser = true;
-                OverrideFirstRunPage = "";
-                OverridePostUpdatePage = "";
-              };
-              preferences = {
-                "datareporting.policy.dataSubmissionPolicyBypassNotification" = true;
-                "browser.aboutwelcome.enabled" = false;
-                "browser.startup.homepage_override.mstone" = "ignore";
-              };
-            };
-
-            systemd.services.mock-llm = {
-              wantedBy = [ "multi-user.target" ];
-              serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./mock-llm.py}";
-            };
-
-            systemd.user.services.sstt-daemon = {
-              inherit (unit) description;
-              environment = unit.environment // {
-                RUST_LOG = "sstt_daemon=debug";
-              };
-              wantedBy = [ "default.target" ];
-              serviceConfig = {
-                ExecStart = unit.execStart;
-                Restart = unit.restart;
-              };
-            };
           };
 
-        testScript = ''
-          jfk = "${jfk}"
-          jfk_head = "${jfkHead}"
-          silence = "${silence}"
-          ${builtins.readFile ./test.py}
-        '';
+        testScript = testScript ./test.py;
+      };
+
+      # labwc (wlroots) hands a native Wayland app's PRIMARY to XWayland only while an X11 window has focus.
+      packages.vm-labwc = pkgs.testers.runNixOSTest {
+        name = "sstt-vm-labwc";
+        enableOCR = true;
+        nodes.machine =
+          { pkgs, config, ... }:
+          {
+            imports = [ common ];
+
+            # wlroots does not start on the default -vga std, and its GLES renderer does not run in the VM.
+            virtualisation.qemu.options = [ "-vga none -device virtio-gpu-pci" ];
+            environment.variables.WLR_RENDERER = "pixman";
+
+            services.getty.autologinUser = "alice";
+            programs.labwc.enable = true;
+            programs.bash.loginShellInit = ''
+              if [ "$(tty)" = /dev/tty1 ]; then
+                exec labwc
+              fi
+            '';
+            environment.etc."xdg/labwc/autostart".text = ''
+              dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY
+              systemd-cat -t fcitx5 ${config.i18n.inputMethod.package}/bin/fcitx5 --verbose=sstt=5 &
+            '';
+
+            environment.systemPackages = [ pkgs.lswt ];
+          };
+
+        testScript = testScript ./labwc.py;
       };
     };
 }

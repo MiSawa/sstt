@@ -8,6 +8,25 @@
         let
           inherit (pkgs) lib;
           fcitx5 = pkgs.qt6Packages.fcitx5-with-addons.override { addons = [ pkgs.fcitx5-skk ]; };
+          vmTest = name: package: desktop: {
+            category = "testing";
+            inherit name;
+            help = "run the ${desktop} VM test with this user's KVM, which the nix build sandbox cannot use (output in $PRJ_DATA_DIR/state/${name}-out)";
+            command = ''
+              set -euo pipefail
+              driver=$(nix build --no-link --print-out-paths "$PRJ_ROOT#packages.${pkgs.stdenv.hostPlatform.system}.${package}.driver")
+              out="$PRJ_DATA_DIR/state/${name}-out"
+              rm -rf "$out"
+              mkdir -p "$out"
+              # vde_switch exits when its stdin reaches EOF, and the driver then hangs at "start all VLans".
+              # Under pueue or an agent, stdin is /dev/null, so hand it a pipe that stays open.
+              if [ -t 0 ]; then
+                "$driver/bin/nixos-test-driver" --output_directory "$out" "$@"
+              else
+                "$driver/bin/nixos-test-driver" --output_directory "$out" "$@" < <(sleep infinity)
+              fi
+            '';
+          };
         in
         {
           env = [
@@ -147,24 +166,8 @@
                 ${lib.getExe pkgs.nvfetcher} "''${args[@]}" "$@"
               '';
             }
-            {
-              category = "testing";
-              name = "vm-test";
-              help = "run the GNOME VM test with this user's KVM, which the nix build sandbox cannot use (output in $PRJ_DATA_DIR/state/vm-out)";
-              command = ''
-                set -euo pipefail
-                driver=$(nix build --no-link --print-out-paths "$PRJ_ROOT#packages.${pkgs.stdenv.hostPlatform.system}.vm-text-editor.driver")
-                rm -rf "$PRJ_DATA_DIR/state/vm-out"
-                mkdir -p "$PRJ_DATA_DIR/state/vm-out"
-                # vde_switch exits when its stdin reaches EOF, and the driver then hangs at "start all VLans".
-                # Under pueue or an agent, stdin is /dev/null, so hand it a pipe that stays open.
-                if [ -t 0 ]; then
-                  "$driver/bin/nixos-test-driver" --output_directory "$PRJ_DATA_DIR/state/vm-out" "$@"
-                else
-                  "$driver/bin/nixos-test-driver" --output_directory "$PRJ_DATA_DIR/state/vm-out" "$@" < <(sleep infinity)
-                fi
-              '';
-            }
+            (vmTest "vm-test" "vm-text-editor" "GNOME")
+            (vmTest "vm-labwc" "vm-labwc" "labwc")
             {
               category = "models";
               name = "whisper-model";
