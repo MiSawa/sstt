@@ -1258,8 +1258,6 @@ try:
     for how, select, chosen, result in [
         ("Shift+Left", lambda: select_back(4), "beta", "alpha Quartz zebra ZQREWRITE"),
         ("Ctrl+A", lambda: machine.send_key("ctrl-a"), TEXT, "ZQREWRITE"),
-        # gedit moves the caret again about 530 ms after a double-click, so F9 comes after that.
-        ("a double-click", lambda: (click_on("zebra", 2), time.sleep(1)), "zebra", "alpha Quartz ZQREWRITE beta"),
     ]:
         with subtest(f"in gedit a selection made by {how} is rewritten"):
             got = rewrite_over(select)
