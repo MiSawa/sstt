@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::config::LlmGroup;
+use crate::{config::LlmGroup, stt::join_lines};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "あなたは音声入力の文字起こしを整える校正者です。\
 <before> と <after> はカーソルの前後の文で、文脈としてだけ使います。\
@@ -151,7 +151,7 @@ pub fn split_candidates(reply: &str, raw: &str) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     let mut flush = |current: &mut Vec<&str>| {
-        let candidate = current.join("\n").trim().to_owned();
+        let candidate = join_lines(&current.join("\n"));
         current.clear();
         if !candidate.is_empty() && candidate != raw && !candidates.contains(&candidate) {
             candidates.push(candidate);
@@ -467,7 +467,7 @@ mod tests {
     fn candidates_split_on_a_line_of_three_dashes() {
         assert_eq!(
             split_candidates("one\n---\ntwo\nlines\n --- \n\n---\nthree\n", "raw"),
-            vec!["one", "two\nlines", "three"]
+            vec!["one", "two lines", "three"]
         );
     }
 
@@ -487,6 +487,15 @@ mod tests {
         );
         assert!(split_candidates("raw", "raw").is_empty());
         assert!(split_candidates("", "raw").is_empty());
+        assert!(split_candidates("今日は\n晴れ", "今日は晴れ").is_empty());
+    }
+
+    #[test]
+    fn a_candidate_on_several_lines_becomes_one_line() {
+        assert_eq!(
+            split_candidates("今日は、\n晴れです。\r\nHello\nworld\u{2028}!", "raw"),
+            vec!["今日は、晴れです。Hello world!"]
+        );
     }
 
     fn group(extra: Option<toml::Table>) -> LlmGroup {

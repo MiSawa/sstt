@@ -23,9 +23,13 @@ pub fn parse_response(body: &str) -> Result<String> {
     Ok(join_lines(&response.text))
 }
 
-fn join_lines(text: &str) -> String {
+/// Joins the lines of `text` into one at every kind of line break, so a commit never acts as Enter.
+pub fn join_lines(text: &str) -> String {
+    let breaks = [
+        '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ];
     let mut out = String::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in text.split(breaks).map(str::trim).filter(|l| !l.is_empty()) {
         let needs_space = out
             .chars()
             .last()
@@ -247,6 +251,15 @@ mod tests {
             parse_response("{\"text\": \"Hello\\nworld\"}").unwrap(),
             "Hello world"
         );
+    }
+
+    #[test]
+    fn every_kind_of_line_break_joins() {
+        assert_eq!(
+            join_lines("a\r\nb\rc\u{b}d\u{c}e\u{85}f\u{2028}g\u{2029}h"),
+            "a b c d e f g h"
+        );
+        assert_eq!(join_lines("もって、\u{2028}この夏の"), "もって、この夏の");
     }
 
     #[test]
