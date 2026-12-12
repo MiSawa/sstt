@@ -128,6 +128,9 @@ struct Choosing : Session {
   std::vector<std::string> candidates;
   size_t index = 0;
   std::string notice;
+  bool asked = false;
+  size_t pending = 0;
+  bool advance = false;
 };
 
 struct Selection {
@@ -754,6 +757,18 @@ public:
                          onFailed(session, message);
                          return true;
                        });
+    pendingMatch_ =
+        bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Pending"),
+                       [this](fcitx::dbus::Message &msg) {
+                         if (!fromDaemon(msg)) {
+                           return true;
+                         }
+                         uint64_t session = 0;
+                         uint32_t pending = 0;
+                         msg >> session >> pending;
+                         onPending(session, pending);
+                         return true;
+                       });
     noticeMatch_ =
         bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Notice"),
                        [this](fcitx::dbus::Message &msg) {
@@ -791,7 +806,9 @@ public:
     const auto id = choosing->id;
     const auto text = choosing->candidates[index];
     const auto kind = choosing->kind;
-    call("Cancel", id).send();
+    auto msg = call("Choose", id);
+    msg << static_cast<uint32_t>(index);
+    msg.send();
     finish(ic);
     if (!ic || !ic->hasFocus()) {
       return false;
@@ -933,10 +950,32 @@ private:
                (shift && isSym(key, {FcitxKey_Tab}))) {
       move(choosing, -1);
     } else if (isSym(key, {FcitxKey_space, FcitxKey_Tab})) {
-      move(choosing, 1);
+      forward(choosing);
     } else if (const int digit = digitOf(key); digit >= 0) {
       choose(static_cast<size_t>(digit));
     }
+  }
+
+  // The first forward move of a dictation asks for the other transcriptions. At
+  // the last candidate it then waits for them instead of doing nothing.
+  void forward(Choosing &choosing) {
+    auto *ic = choosing.ic.get();
+    if (!ic) {
+      return;
+    }
+    const bool dictation = std::holds_alternative<Dictate>(choosing.kind);
+    const bool asking = dictation && !choosing.asked;
+    if (asking) {
+      choosing.asked = true;
+      call("More", choosing.id).send();
+    }
+    const bool last = choosing.index + 1 >= choosing.candidates.size();
+    if (dictation && last && (asking || choosing.pending > 0)) {
+      choosing.advance = true;
+      render(ic, choosing, true);
+      return;
+    }
+    move(choosing, 1);
   }
 
   void move(Choosing &choosing, int step) {
@@ -944,6 +983,7 @@ private:
     if (!ic) {
       return;
     }
+    choosing.advance = false;
     const auto last = static_cast<int>(choosing.candidates.size()) - 1;
     const auto next =
         std::clamp(static_cast<int>(choosing.index) + step, 0, last);
@@ -1296,6 +1336,20 @@ private:
     render(ic, choosing, window);
   }
 
+  void onPending(uint64_t session, uint32_t pending) {
+    auto *choosing = std::get_if<Choosing>(&state_);
+    if (!choosing || choosing->id != session) {
+      return;
+    }
+    choosing->pending = pending;
+    if (pending == 0 && choosing->advance) {
+      choosing->advance = false;
+      if (auto *ic = choosing->ic.get()) {
+        render(ic, *choosing, ic->inputPanel().candidateList() != nullptr);
+      }
+    }
+  }
+
   void onNotice(uint64_t session, std::string message) {
     auto *choosing = std::get_if<Choosing>(&state_);
     if (!choosing || choosing->id != session || !choosing->ic.get()) {
@@ -1312,8 +1366,13 @@ private:
     if (!ic || candidates.empty()) {
       return;
     }
+    const auto first = choosing.candidates.size();
     for (auto &candidate : candidates) {
       choosing.candidates.push_back(std::move(candidate));
+    }
+    if (choosing.advance) {
+      choosing.index = first;
+      choosing.advance = false;
     }
     SSTT_DEBUG() << "session " << choosing.id << ": candidate added (total "
                  << choosing.candidates.size() << ")";
@@ -1333,6 +1392,10 @@ private:
     }
     if (!choosing.notice.empty()) {
       aux += std::string(aux.empty() ? "" : " ") + choosing.notice;
+    }
+    if (choosing.advance) {
+      aux += std::string(aux.empty() ? "" : " ") +
+             "（ほかの文字起こしを待っています）";
     }
     if (!aux.empty()) {
       panel.setAuxUp(fcitx::Text(aux));
@@ -1457,8 +1520,8 @@ private:
   uint64_t caretMovedAt_ = 0;
   uint64_t reportedAt_ = 0;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
-      failedMatch_, noticeMatch_, transcribingMatch_, instructionMatch_,
-      startSlot_, stopSlot_;
+      failedMatch_, noticeMatch_, pendingMatch_, transcribingMatch_,
+      instructionMatch_, startSlot_, stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;
