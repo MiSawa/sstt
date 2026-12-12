@@ -10,8 +10,6 @@
   vulkan-headers,
   vulkan-loader,
   cudaPackages ? { },
-  rocmPackages ? { },
-  rocmGpuTargets ? rocmPackages.clr.localGpuTargets or rocmPackages.clr.gpuTargets,
   source,
   backend ? "cpu",
 }:
@@ -20,10 +18,8 @@ let
     "cpu"
     "vulkan"
     "cuda"
-    "rocm"
   ];
   cuda = backend == "cuda";
-  rocm = backend == "rocm";
   vulkan = backend == "vulkan";
   effectiveStdenv = if cuda then cudaPackages.backendStdenv else stdenv;
 in
@@ -53,14 +49,6 @@ effectiveStdenv.mkDerivation {
         libcublas
       ]
     )
-    ++ lib.optionals rocm (
-      with rocmPackages;
-      [
-        clr
-        hipblas
-        rocblas
-      ]
-    )
     ++ lib.optionals vulkan [
       spirv-headers
       vulkan-headers
@@ -77,11 +65,6 @@ effectiveStdenv.mkDerivation {
   ++ lib.optionals cuda [
     (lib.cmakeBool "GGML_CUDA" true)
     (lib.cmakeFeature "CMAKE_CUDA_ARCHITECTURES" cudaPackages.flags.cmakeCudaArchitecturesString)
-  ]
-  ++ lib.optionals rocm [
-    (lib.cmakeBool "GGML_HIP" true)
-    (lib.cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.clr.hipClangPath}/clang++")
-    (lib.cmakeFeature "CMAKE_HIP_ARCHITECTURES" (builtins.concatStringsSep ";" rocmGpuTargets))
   ];
   installPhase = ''
     runHook preInstall

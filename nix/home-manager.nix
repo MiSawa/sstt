@@ -31,11 +31,10 @@
             "cpu"
             "vulkan"
             "cuda"
-            "rocm"
           ];
           default = "cpu";
           example = "vulkan";
-          description = "The device `packages.speech` runs the model on. `cpu` needs no driver. `vulkan` runs on NVIDIA, Radeon and Intel GPUs through the system's Vulkan driver, and is the GPU backend speech.cpp checks and releases. `cuda` runs on NVIDIA GPUs only, is not checked by speech.cpp, and needs `nixpkgs.config.allowUnfree`. `rocm` runs on Radeon GPUs through HIP and is not checked by speech.cpp. A GPU backend needs the GPU driver installed on the system, on NixOS `hardware.graphics.enable` and the NVIDIA or AMD driver. The worker uses speech.cpp's default device.";
+          description = "The device `packages.speech` runs the model on. `cpu` needs no driver. `vulkan` runs on NVIDIA, Radeon and Intel GPUs through the system's Vulkan driver, and is the GPU backend speech.cpp checks and releases. `cuda` runs on NVIDIA GPUs only, is not checked by speech.cpp, and needs `nixpkgs.config.allowUnfree`; it builds ggml's CUDA code, which, built for ROCm at speech.cpp 0.16.0, failed an assertion (`mmq.cu:126`) with Qwen3-ASR and Cohere Transcribe. There is no ROCm backend for that reason: use `vulkan` on Radeon GPUs. A GPU backend needs the GPU driver installed on the system, on NixOS `hardware.graphics.enable` and the NVIDIA or AMD driver. The worker uses speech.cpp's default device.";
         };
 
         packages = {
