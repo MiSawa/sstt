@@ -48,7 +48,7 @@
             imports = [ (pkgsOuter.path + "/nixos/tests/common/user-account.nix") ];
 
             virtualisation = {
-              memorySize = 4096;
+              memorySize = 6144;
               cores = 4;
             };
 
@@ -102,8 +102,24 @@
               pkgs.gnome-text-editor
               pkgs.foot
               pkgs.featherpad
+              pkgs.gedit
               pkgs.gnomeExtensions.kimpanel
             ];
+
+            programs.firefox = {
+              enable = true;
+              policies = {
+                DisableTelemetry = true;
+                DontCheckDefaultBrowser = true;
+                OverrideFirstRunPage = "";
+                OverridePostUpdatePage = "";
+              };
+              preferences = {
+                "datareporting.policy.dataSubmissionPolicyBypassNotification" = true;
+                "browser.aboutwelcome.enabled" = false;
+                "browser.startup.homepage_override.mstone" = "ignore";
+              };
+            };
 
             systemd.services.mock-llm = {
               wantedBy = [ "multi-user.target" ];

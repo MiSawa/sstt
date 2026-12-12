@@ -43,14 +43,14 @@ def wait_log(pattern, before, what, timeout=60):
     machine.log(f"saw: {what}")
 
 
-def save():
+def save(path=OUT):
     # Text Editor writes by renaming, so a new mtime means the whole file is there.
     # An unmodified buffer is not written at all; then this waits the full 2 seconds.
-    before = machine.succeed(f"stat -c %y {OUT}")
+    before = machine.succeed(f"stat -c %y {path}")
     machine.send_key("ctrl-s")
     for _ in range(20):
         time.sleep(0.1)
-        if machine.succeed(f"stat -c %y {OUT}") != before:
+        if machine.succeed(f"stat -c %y {path}") != before:
             return
 
 
@@ -72,8 +72,8 @@ def screen_text():
     return machine.get_screen_text() + "\n" + raw
 
 
-def saved_text():
-    return machine.succeed(f"cat {OUT}")
+def saved_text(path=OUT):
+    return machine.succeed(f"cat {path}")
 
 
 def clear_document():
@@ -1199,6 +1199,102 @@ try:
         retry(lambda _: "Untitled" not in titles(), 60)
         retry(focus_editor, 120)
         machine.sleep(2)
+
+    # GTK3 reports surrounding text without the selection bounds, so these selections come from PRIMARY.
+    TEXT = "alpha Quartz zebra beta"
+    GEDIT = "/home/alice/gedit.txt"
+
+    def open_app(launch, title):
+        machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 setsid {launch} >/dev/null 2>&1 &"))
+        retry(lambda _: title in titles(), 120)
+        activate(title)
+
+    def rewrite_over(select):
+        """Type TEXT, select with select(), press F9; return the selection the mock got, or None if refused."""
+        machine.send_key("ctrl-a")
+        machine.send_key("delete")
+        machine.send_chars(TEXT)
+        time.sleep(0.5)
+        select()
+        time.sleep(0.5)
+        requests = len(mock_requests().splitlines())
+        shown = count("1 candidate(s), window")
+        refused = count("aux: 書き換えるには")
+        hold_f8(800, "f9")
+        retry(lambda _: count("1 candidate(s), window") > shown or count("aux: 書き換えるには") > refused, 120)
+        sent = rewrites_sent(requests)
+        if not sent:
+            return None
+        return re.findall(r"<selection>(.*?)</selection>", sent[0]["messages"][-1]["content"], re.S)[0]
+
+    def confirm():
+        changed = count("the selection changed; nothing committed")
+        machine.send_key("ret")
+        time.sleep(0.5)
+        assert count("the selection changed; nothing committed") == changed, "the commit was refused"
+
+    def refused(chosen, what):
+        if chosen is not None:
+            machine.send_key("esc")
+            time.sleep(0.5)
+        assert chosen is None, f"{what}: {chosen!r} was taken as the selection"
+
+    def drag_then_click():
+        left, top, width, height = word_box("Quartz")
+        drag(left + 2, top + height // 2, left + width - 1, top + height // 2)
+        time.sleep(0.5)
+        click(left + 4 * width, top + height // 2)
+
+    def deselect():
+        select_back(4)
+        machine.send_key("right")
+
+    set_llm("ok")
+    machine.succeed(f"su - alice -c 'touch {GEDIT}'")
+    open_app(f"gedit {GEDIT}", "gedit.txt")
+    for how, select, chosen, result in [
+        ("Shift+Left", lambda: select_back(4), "beta", "alpha Quartz zebra ZQREWRITE"),
+        ("Ctrl+A", lambda: machine.send_key("ctrl-a"), TEXT, "ZQREWRITE"),
+        # gedit moves the caret again about 530 ms after a double-click, so F9 comes after that.
+        ("a double-click", lambda: (click_on("zebra", 2), time.sleep(1)), "zebra", "alpha Quartz ZQREWRITE beta"),
+    ]:
+        with subtest(f"in gedit a selection made by {how} is rewritten"):
+            got = rewrite_over(select)
+            assert got == chosen, got
+            confirm()
+            save(GEDIT)
+            assert saved_text(GEDIT).strip() == result, saved_text(GEDIT)
+
+    with subtest("in gedit a click after a drag refuses the rewrite"):
+        # gedit keeps PRIMARY but stops offering the dragged text, and no change is announced.
+        refused(rewrite_over(drag_then_click), "after the click")
+        save(GEDIT)
+        assert saved_text(GEDIT).strip() == TEXT, saved_text(GEDIT)
+    machine.succeed(as_alice("pkill -f gedit"))
+    retry(lambda _: "gedit.txt" not in titles(), 60)
+
+    machine.succeed(
+        "cat > /tmp/sstt.html <<'EOF'\n<title>sstt page</title>"
+        '<textarea autofocus style="width:90%;height:300px;font-size:36px;font-family:monospace"></textarea>\nEOF'
+    )
+    open_app("firefox --new-window file:///tmp/sstt.html", "sstt page")
+    click(400, 250)
+    for how, select, chosen in [
+        ("a drag", lambda: drag_over("Quartz"), "Quartz"),
+        ("Shift+Left", lambda: select_back(4), "beta"),
+        ("Ctrl+A", lambda: machine.send_key("ctrl-a"), TEXT),
+    ]:
+        with subtest(f"in Firefox a selection made by {how} is rewritten"):
+            got = rewrite_over(select)
+            assert got == chosen, got
+            confirm()
+
+    with subtest("in Firefox a selection removed with Right refuses the rewrite"):
+        refused(rewrite_over(deselect), "after Right")
+    machine.succeed(as_alice("pkill -f firefox"))
+    retry(lambda _: "sstt page" not in titles(), 60)
+    retry(focus_editor, 120)
+    machine.sleep(2)
 
     with subtest("the mock got the selection and the instruction, and the journal holds neither"):
         sent = [json.loads(line) for line in mock_requests().splitlines()]
