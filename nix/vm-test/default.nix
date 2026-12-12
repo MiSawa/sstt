@@ -17,7 +17,7 @@
         speech = self'.packages.speech-cpp;
         model = self'.packages.model-qwen3-asr-0_6b;
         settings = {
-          recording.max_seconds = 10;
+          recording.max_seconds = 5;
           llm.candidates = {
             base_url = "http://127.0.0.1:8081/v1";
             model = "mock";

@@ -44,8 +44,14 @@ def wait_log(pattern, before, what, timeout=60):
 
 
 def save():
+    # Text Editor writes by renaming, so a new mtime means the whole file is there.
+    # An unmodified buffer is not written at all; then this waits the full 2 seconds.
+    before = machine.succeed(f"stat -c %y {OUT}")
     machine.send_key("ctrl-s")
-    machine.sleep(2)
+    for _ in range(20):
+        time.sleep(0.1)
+        if machine.succeed(f"stat -c %y {OUT}") != before:
+            return
 
 
 def shell_eval(js):
@@ -55,6 +61,15 @@ def shell_eval(js):
             'gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$(cat /tmp/shell.js)"'
         )
     )
+
+
+def screen_text():
+    # The driver's OCR preprocessing loses light text on the dark candidate popup now and then,
+    # so the raw screenshot is read as well. get_screen_text_variants catches it but takes minutes.
+    path = os.path.join(machine.out_dir, "screen-text.png")
+    machine.screenshot(path)
+    raw = subprocess.run(["tesseract", path, "-", "--psm", "3"], capture_output=True, text=True, check=True).stdout
+    return machine.get_screen_text() + "\n" + raw
 
 
 def saved_text():
@@ -131,7 +146,7 @@ def dictations_sent(since):
     return [b for b in sent if "<instruction>" not in b["messages"][-1]["content"]]
 
 
-def dictate(wav, hold_ms=1500, key="f8"):
+def dictate(wav, hold_ms=800, key="f8"):
     machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
     n = count("aux: 録音中…")
     hold_f8(hold_ms, key)
@@ -267,11 +282,11 @@ try:
 
     with subtest("hold F8, speak, see the candidate inline, confirm it"):
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
         machine.screenshot("inline")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         machine.log(f"screen text: {screen!r}")
         assert "fellow" in screen, screen
         machine.send_key("1")
@@ -295,7 +310,7 @@ try:
         c = count("1 candidate(s)")
         t = count("文字起こし中")
         idle = count("-> Idle")
-        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
         key_event("f8", True)
         wait_log("aux: 録音中…", n, "recording")
@@ -314,7 +329,7 @@ try:
         c = count("1 candidate(s)")
         idle = count("-> Idle")
         ready = count("sstt-daemon: worker ready")
-        dictate(jfk, 1000)
+        dictate(jfk_head, 1000)
         wait_log("aux: 文字起こし中…", n, "transcribing")
         machine.send_key("esc")
         wait_log("-> Idle", idle, "daemon back to Idle", 300)
@@ -327,7 +342,7 @@ try:
     with subtest("the next dictation works after the worker is killed"):
         machine.succeed("pkill -KILL -f 'speech worker'")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown after the worker was killed", 900)
         machine.send_key("esc")
         machine.sleep(1)
@@ -339,7 +354,7 @@ try:
 
     with subtest("Esc while the candidate list is shown"):
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate list shown", 900)
         machine.send_key("esc")
         machine.sleep(1)
@@ -354,13 +369,13 @@ try:
         save()
         assert saved_text().strip() == "keep", saved_text()
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
-        assert "fellow" in machine.get_screen_text()
+        assert "fellow" in screen_text()
         machine.send_key("backspace")
         machine.sleep(1)
-        screen = machine.get_screen_text()
+        screen = screen_text()
         assert "fellow" not in screen, screen
         save()
         assert saved_text().strip() == "keep", saved_text()
@@ -371,13 +386,13 @@ try:
     with subtest("the inline candidate is not committed when focus leaves"):
         clear_document()
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         shell_eval("Main.overview.show()")
         machine.sleep(2)
         retry(focus_editor, 60)
         machine.sleep(2)
-        screen = machine.get_screen_text()
+        screen = screen_text()
         assert "fellow" not in screen, screen
         save()
         assert saved_text() == "", saved_text()
@@ -392,11 +407,11 @@ try:
         assert saved_text().strip() == "keep", saved_text()
         select_back(4)
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
         machine.screenshot("selection-window")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         machine.log(f"screen text: {screen!r}")
         assert "fellow" in screen, screen
         machine.send_key("esc")
@@ -407,10 +422,10 @@ try:
     with subtest("Backspace on a candidate over a selection keeps the selection"):
         select_back(4)
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
-        assert "fellow" in machine.get_screen_text()
+        assert "fellow" in screen_text()
         machine.send_key("backspace")
         machine.sleep(1)
         save()
@@ -425,7 +440,7 @@ try:
     with subtest("confirming a candidate over a selection replaces the selection"):
         select_back(4)
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
         machine.send_key("1")
@@ -440,7 +455,7 @@ try:
 
     with subtest("the daemon stops a recording at its limit when no release arrives"):
         clear_document()
-        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
         t = count("aux: 文字起こし中…")
         c = count("1 candidate(s)")
@@ -456,7 +471,7 @@ try:
         key_event("f8", False)
         machine.sleep(1)
         machine.screenshot("daemon-limit")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         assert "fellow" in screen, screen
         machine.send_key("1")
         machine.sleep(1)
@@ -466,7 +481,7 @@ try:
     with subtest("toggle: tap F8 to start, tap F8 again to stop, confirm the candidate"):
         clear_document()
         set_mode("Toggle")
-        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
         t = count("aux: 文字起こし中…")
         c = count("1 candidate(s)")
@@ -478,7 +493,7 @@ try:
         wait_log("aux: 文字起こし中…", t, "transcribing")
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         machine.sleep(1)
-        screen = machine.get_screen_text()
+        screen = screen_text()
         assert "fellow" in screen, screen
         machine.send_key("1")
         machine.sleep(1)
@@ -487,7 +502,7 @@ try:
 
     with subtest("toggle: holding F8 past the auto-repeat delay does not stop the recording"):
         clear_document()
-        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
         t = count("aux: 文字起こし中…")
         c = count("1 candidate(s)")
@@ -509,19 +524,19 @@ try:
         set_llm("ok")
         added = count("candidate added (total 2)")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "raw candidate shown", 900)
         wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
         machine.sleep(1)
         machine.screenshot("refined-inline")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         machine.log(f"screen text: {screen!r}")
         assert "fellow" in screen, screen
         assert "REFINED" not in screen, screen
         machine.send_key("spc")
         machine.sleep(1)
         machine.screenshot("refined-window")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         machine.log(f"screen text: {screen!r}")
         assert "REFINED" in screen, screen
         machine.send_key("ret")
@@ -537,7 +552,7 @@ try:
         added = count("candidate added")
         requests = len(mock_requests().splitlines())
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "raw candidate shown", 900)
         machine.send_key("ret")
         machine.sleep(1)
@@ -557,7 +572,7 @@ try:
         failed = count("refinement failed: timed out")
         failed = failed + count("refinement failed: no first token")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "raw candidate shown", 900)
         machine.wait_until_succeeds(
             f"test $(journalctl _UID={UID} --no-pager -o cat | grep -cE 'refinement failed: (timed out|no first token)') -gt {failed}",
@@ -576,7 +591,7 @@ try:
         set_llm("error")
         failed = count("refinement failed: llm returned 500")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "raw candidate shown", 900)
         wait_log("refinement failed: llm returned 500", failed, "refinement failed", 60)
         machine.send_key("ret")
@@ -594,7 +609,7 @@ try:
         requests = len(mock_requests().splitlines())
         added = count("candidate added (total 2)")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "raw candidate shown", 900)
         wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
         sent = [json.loads(line) for line in mock_requests().splitlines()][requests:]
@@ -621,19 +636,19 @@ try:
         machine.succeed("pkill -STOP -f 'speech worker'")
         n = count("文字起こし中")
         c = count("1 candidate(s)")
-        dictate(jfk, 1000)
+        dictate(jfk_head, 1000)
         wait_log("aux: 文字起こし中…", n, "transcribing")
         machine.succeed(as_alice("sh /tmp/forge.sh"))
         machine.sleep(2)
         assert count("1 candidate(s)") == c, "a forged candidate was accepted"
-        assert "FORGED" not in machine.get_screen_text()
+        assert "FORGED" not in screen_text()
         machine.succeed("pkill -CONT -f 'speech worker'")
         wait_log("1 candidate(s)", c, "genuine candidate shown", 900)
         added = count("candidate added")
         machine.succeed(as_alice("sh /tmp/forge.sh"))
         machine.sleep(2)
         assert count("candidate added") == added, "a forged candidate was appended"
-        screen = machine.get_screen_text()
+        screen = screen_text()
         assert "fellow" in screen and "FORGED" not in screen, screen
         machine.send_key("ret")
         machine.sleep(1)
@@ -651,11 +666,11 @@ try:
         requests = len(mock_requests().splitlines())
         edge = count("the selection touches an end")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
         machine.sleep(1)
         machine.screenshot("rewrite-window")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         machine.log(f"screen text: {screen!r}")
         assert "fellow" in screen, screen
         assert "Quartz" in screen, screen
@@ -681,7 +696,7 @@ try:
         select_back(12)
         edge = count("the selection touches an end")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
         machine.sleep(1)
         machine.screenshot("rewrite-edge")
@@ -696,7 +711,7 @@ try:
         machine.send_chars("keep me")
         select_back(7)
         c = count("1 candidate(s)")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
         machine.send_key("esc")
         machine.sleep(1)
@@ -713,7 +728,7 @@ try:
         select_back(12)
         requests = len(mock_requests().splitlines())
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "rewrite candidate shown", 900)
         machine.sleep(1)
         machine.screenshot("rewrite-by-dictation-hotkey")
@@ -731,11 +746,11 @@ try:
         requests = len(mock_requests().splitlines())
         c = count("1 candidate(s)")
         added = count("candidate added (total 2)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "dictation candidate shown", 900)
         wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
         machine.sleep(1)
-        screen = machine.get_screen_text()
+        screen = screen_text()
         assert "fellow" in screen and "ZQREWRITE" not in screen, screen
         machine.send_key("ret")
         machine.sleep(1)
@@ -748,7 +763,7 @@ try:
         machine.send_chars("Quartz zebra")
         select_back(12)
         c = count("1 candidate(s)")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("1 candidate(s)", c, "rewrite by its own hotkey with the switch off", 900)
         machine.send_key("esc")
         machine.sleep(1)
@@ -761,7 +776,7 @@ try:
         shown = count("aux: 書き換えるには")
         recording = count("aux: 録音中…")
         started = count("-> Recording")
-        hold_f8(1500, "f9")
+        hold_f8(800, "f9")
         wait_log("aux: 書き換えるには", shown, "rewrite refused without a selection")
         machine.sleep(1)
         machine.screenshot("rewrite-no-selection")
@@ -787,7 +802,7 @@ try:
             requests = len(mock_requests().splitlines())
             taken = count("selection taken from PRIMARY")
             c = count("1 candidate(s), window")
-            dictate(jfk, 1500, "f9")
+            dictate(jfk_head, 800, "f9")
             wait_log("1 candidate(s), window", c, f"rewrite over {how}", 900)
             assert count("selection taken from PRIMARY") > taken
             machine.send_key("ret")
@@ -808,7 +823,7 @@ try:
         heard = count("instruction heard")
         c = count("1 candidate(s), window")
         refused = count("the selection changed; nothing committed")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("instruction heard", heard, "rewrite instruction heard", 900)
         click_on("beta")
         wait_log("1 candidate(s), window", c, "rewrite candidate after the click", 60)
@@ -830,7 +845,7 @@ try:
         machine.sleep(1)
         requests = len(mock_requests().splitlines())
         c = count("1 candidate(s), window")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("1 candidate(s), window", c, "rewrite over the adjusted drag", 900)
         machine.send_key("ret")
         machine.sleep(1)
@@ -851,7 +866,7 @@ try:
         rewrites = recordings_started("Rewrite")
         dictations = recordings_started("Dictate")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate after the click", 900)
         assert recordings_started("Rewrite") == rewrites, "the dragged text was taken as the selection"
         assert recordings_started("Dictate") == dictations + 1
@@ -868,7 +883,7 @@ try:
         select_back(12)
         set_llm("error")
         failed = count("failed: llm returned 500")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("failed: llm returned 500", failed, "rewrite failed", 900)
         machine.sleep(1)
         machine.screenshot("rewrite-failed")
@@ -885,11 +900,11 @@ try:
         select_back(12)
         set_llm("long")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500, "f9")
+        dictate(jfk_head, 800, "f9")
         wait_log("1 candidate(s)", c, "long rewrite shown", 900)
         machine.sleep(1)
         machine.screenshot("rewrite-long")
-        screen = machine.get_screen_text()
+        screen = screen_text()
         machine.log(f"screen text: {screen!r}")
         assert "ZQTAIL" not in screen, screen
         machine.send_key("ret")
@@ -903,12 +918,12 @@ try:
         clear_document()
         set_llm("error")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk, 800)
         wait_log("1 candidate(s)", c, "first candidate shown", 900)
         machine.sleep(1)
         machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
-        hold_f8(1500)
+        hold_f8(800)
         wait_log("aux: 録音中…", n, "the chained recording started")
         wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
         machine.sleep(1)
@@ -925,12 +940,12 @@ try:
         set_llm("stall")
         added = count("candidate added")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "first candidate shown", 900)
         machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         set_llm("error")
         n = count("aux: 録音中…")
-        hold_f8(1500)
+        hold_f8(800)
         wait_log("aux: 録音中…", n, "the chained recording started")
         wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
         machine.sleep(2)
@@ -947,11 +962,11 @@ try:
         set_llm("delay")
         added = count("candidate added")
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "first candidate shown", 900)
         set_llm("error")
         n = count("aux: 録音中…")
-        hold_f8(1500)
+        hold_f8(800)
         wait_log("aux: 録音中…", n, "the chained recording started")
         wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
         machine.sleep(7)
@@ -969,13 +984,13 @@ try:
         select_back(12)
         set_rewrite_on_selection(False)
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown over the selection", 900)
         set_rewrite_on_selection(True)
         rewrites = recordings_started("Rewrite")
         dictations = recordings_started("Dictate")
         n = count("aux: 録音中…")
-        hold_f8(1500)
+        hold_f8(800)
         wait_log("aux: 録音中…", n, "the chained recording started")
         wait_log("1 candidate(s)", c + 1, "second candidate shown", 900)
         assert recordings_started("Rewrite") == rewrites, "the stale selection started a rewrite"
@@ -991,11 +1006,11 @@ try:
     with subtest("the rewrite hotkey on a shown candidate commits it, then refuses without a selection"):
         clear_document()
         c = count("1 candidate(s)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s)", c, "candidate shown", 900)
         shown = count("aux: 書き換えるには")
         started = count("-> Recording")
-        hold_f8(1500, "f9")
+        hold_f8(800, "f9")
         wait_log("aux: 書き換えるには", shown, "rewrite refused without a selection")
         assert count("-> Recording") == started
         machine.sleep(2)
@@ -1006,7 +1021,7 @@ try:
         clear_document()
         set_mode("TapOrHold")
         set_tap_milliseconds(500)
-        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
         t = count("aux: 文字起こし中…")
         c = count("1 candidate(s)")
@@ -1053,7 +1068,7 @@ try:
 
     with subtest("PushToTalk: the same short tap stops the recording"):
         set_mode("PushToTalk")
-        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
         t = count("aux: 文字起こし中…")
         hold_f8(100)
@@ -1075,7 +1090,7 @@ try:
         activate("alice@machine")
         shown = count("aux: 書き換えるには")
         started = count("-> Recording")
-        hold_f8(1500, "f9")
+        hold_f8(800, "f9")
         wait_log("aux: 書き換えるには", shown, "rewrite refused in foot", 30)
         machine.sleep(1)
         assert count("-> Recording") == started
@@ -1098,7 +1113,7 @@ try:
         dictations = recordings_started("Dictate")
         c = count("1 candidate(s), inline")
         added = count("candidate added (total 2)")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s), inline", c, "inline candidate in the second app", 240)
         wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
         assert recordings_started("Rewrite") == rewrites, "the other app's selection started a rewrite"
@@ -1120,7 +1135,7 @@ try:
     with subtest("back in the app that holds the selection, it is still taken"):
         c = count("1 candidate(s), window")
         rewrites = recordings_started("Rewrite")
-        dictate(jfk, 1500)
+        dictate(jfk_head, 800)
         wait_log("1 candidate(s), window", c, "rewrite window shown", 900)
         assert recordings_started("Rewrite") == rewrites + 1
         machine.send_key("esc")
