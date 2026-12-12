@@ -69,6 +69,8 @@ FCITX_CONFIGURATION(
     Option<bool> rewriteOnSelection{
         this, "RewriteOnSelection",
         _("Rewrite when the hotkey is pressed over a selection"), true};
+    Option<bool> showSource{this, "ShowSource",
+                            _("Show where each candidate came from"), true};
     Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::PushToTalk};
     Option<int, IntConstrain> tapMilliseconds{
         this, "TapMilliseconds",
@@ -124,8 +126,12 @@ struct Recording : Session {
   bool latched;
 };
 struct Transcribing : Session {};
+struct Shown {
+  std::string text;
+  std::string label;
+};
 struct Choosing : Session {
-  std::vector<std::string> candidates;
+  std::vector<Shown> candidates;
   size_t index = 0;
   std::string notice;
   bool asked = false;
@@ -630,8 +636,12 @@ class Sstt;
 
 class Candidate : public fcitx::CandidateWord {
 public:
-  Candidate(Sstt *owner, size_t index, const std::string &label)
+  Candidate(Sstt *owner, size_t index, const std::string &label,
+            const std::string &comment)
       : fcitx::CandidateWord(fcitx::Text(label)), owner_(owner), index_(index) {
+    if (!comment.empty()) {
+      setComment(fcitx::Text(comment));
+    }
   }
   void select(fcitx::InputContext *ic) const override;
 
@@ -705,8 +715,14 @@ public:
             return true;
           }
           uint64_t session = 0;
-          std::vector<std::string> candidates;
-          msg >> session >> candidates;
+          std::vector<fcitx::dbus::DBusStruct<std::string, std::string>>
+              received;
+          msg >> session >> received;
+          std::vector<Shown> candidates;
+          for (auto &entry : received) {
+            auto &[text, label] = entry.data();
+            candidates.push_back({std::move(text), std::move(label)});
+          }
           onCandidates(session, std::move(candidates));
           return true;
         });
@@ -757,6 +773,19 @@ public:
                          onFailed(session, message);
                          return true;
                        });
+    labelMatch_ =
+        bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Label"),
+                       [this](fcitx::dbus::Message &msg) {
+                         if (!fromDaemon(msg)) {
+                           return true;
+                         }
+                         uint64_t session = 0;
+                         uint32_t index = 0;
+                         std::string label;
+                         msg >> session >> index >> label;
+                         onLabel(session, index, std::move(label));
+                         return true;
+                       });
     pendingMatch_ =
         bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Pending"),
                        [this](fcitx::dbus::Message &msg) {
@@ -804,7 +833,7 @@ public:
     }
     auto *ic = choosing->ic.get();
     const auto id = choosing->id;
-    const auto text = choosing->candidates[index];
+    const auto text = choosing->candidates[index].text;
     const auto kind = choosing->kind;
     auto msg = call("Choose", id);
     msg << static_cast<uint32_t>(index);
@@ -850,7 +879,8 @@ private:
                  << " rewrite_hotkey="
                  << fcitx::Key::keyListToString(*config_.rewriteHotkey)
                  << " rewrite_on_selection="
-                 << (*config_.rewriteOnSelection ? "on" : "off");
+                 << (*config_.rewriteOnSelection ? "on" : "off")
+                 << " show_source=" << (*config_.showSource ? "on" : "off");
   }
 
   Session *active() {
@@ -1307,7 +1337,7 @@ private:
     return "書き換え：«" + instruction + "»";
   }
 
-  void onCandidates(uint64_t session, std::vector<std::string> candidates) {
+  void onCandidates(uint64_t session, std::vector<Shown> candidates) {
     if (auto *choosing = std::get_if<Choosing>(&state_);
         choosing && choosing->id == session) {
       append(*choosing, std::move(candidates));
@@ -1336,6 +1366,17 @@ private:
     render(ic, choosing, window);
   }
 
+  void onLabel(uint64_t session, uint32_t index, std::string label) {
+    auto *choosing = std::get_if<Choosing>(&state_);
+    if (!choosing || choosing->id != session ||
+        index >= choosing->candidates.size() || !choosing->ic.get()) {
+      return;
+    }
+    choosing->candidates[index].label = std::move(label);
+    render(choosing->ic.get(), *choosing,
+           choosing->ic.get()->inputPanel().candidateList() != nullptr);
+  }
+
   void onPending(uint64_t session, uint32_t pending) {
     auto *choosing = std::get_if<Choosing>(&state_);
     if (!choosing || choosing->id != session) {
@@ -1361,7 +1402,7 @@ private:
            choosing->ic.get()->inputPanel().candidateList() != nullptr);
   }
 
-  void append(Choosing &choosing, std::vector<std::string> candidates) {
+  void append(Choosing &choosing, std::vector<Shown> candidates) {
     auto *ic = choosing.ic.get();
     if (!ic || candidates.empty()) {
       return;
@@ -1386,9 +1427,22 @@ private:
     const auto *rewrite = std::get_if<Rewrite>(&choosing.kind);
     std::string aux =
         rewrite ? instructionAux(rewrite->instruction) : std::string();
+    const bool showSource = *config_.showSource;
+    if (showSource) {
+      for (size_t i = 0; i < count; ++i) {
+        if (!choosing.candidates[i].label.empty()) {
+          SSTT_DEBUG() << "session " << choosing.id << ": candidate " << i + 1
+                       << " from " << choosing.candidates[i].label;
+        }
+      }
+    }
     if (count > 1) {
       aux += std::string(aux.empty() ? "" : " ") +
              std::to_string(choosing.index + 1) + "/" + std::to_string(count);
+    }
+    if (showSource && !choosing.candidates[choosing.index].label.empty()) {
+      aux += std::string(aux.empty() ? "" : " ") +
+             choosing.candidates[choosing.index].label;
     }
     if (!choosing.notice.empty()) {
       aux += std::string(aux.empty() ? "" : " ") + choosing.notice;
@@ -1410,14 +1464,16 @@ private:
       list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
       for (size_t i = 0; i < count; ++i) {
         list->append<Candidate>(this, i,
-                                rewrite ? displayOf(choosing.candidates[i])
-                                        : choosing.candidates[i]);
+                                rewrite ? displayOf(choosing.candidates[i].text)
+                                        : choosing.candidates[i].text,
+                                showSource ? choosing.candidates[i].label
+                                           : std::string());
       }
       list->setGlobalCursorIndex(static_cast<int>(choosing.index));
       panel.setCandidateList(std::move(list));
     }
     if (!windowOnly(choosing.kind)) {
-      const auto &current = choosing.candidates[choosing.index];
+      const auto &current = choosing.candidates[choosing.index].text;
       fcitx::Text preedit;
       preedit.append(current, {fcitx::TextFormatFlag::Underline,
                                fcitx::TextFormatFlag::DontCommit});
@@ -1521,7 +1577,7 @@ private:
   uint64_t reportedAt_ = 0;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, noticeMatch_, pendingMatch_, transcribingMatch_,
-      instructionMatch_, startSlot_, stopSlot_;
+      instructionMatch_, labelMatch_, startSlot_, stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;
