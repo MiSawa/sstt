@@ -3,6 +3,7 @@ mod config;
 mod daemon;
 mod glossary;
 mod llm;
+mod scores;
 mod session;
 mod stt;
 mod worker;
