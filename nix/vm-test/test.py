@@ -384,20 +384,19 @@ try:
         save()
         assert saved_text() == "", saved_text()
 
-    # A reading that is busy cannot be cancelled, so a stopped worker is only recovered from when none is running.
-    set_option("ShowInterim", "False", "show_interim=off")
-
     with subtest("Esc while transcribing"):
         machine.succeed("pkill -STOP -f 'speech worker'")
         n = count("文字起こし中")
         c = count("1 candidate(s)")
         idle = count("-> Idle")
         ready = count("sstt-daemon: worker ready")
-        dictate(jfk_head, 1000)
+        aborted = count("aborting it")
+        dictate(jfk_head, 2500)
         wait_log("aux: 文字起こし中…", n, "transcribing")
         machine.send_key("esc")
         wait_log("-> Idle", idle, "daemon back to Idle", 300)
         wait_log("sstt-daemon: worker ready", ready, "worker killed and started again", 300)
+        assert count("aborting it") == aborted + 1, "the reading that the stopped worker held was not aborted at its deadline"
         machine.sleep(5)
         assert count("1 candidate(s)") == c
         save()
@@ -415,8 +414,6 @@ try:
         save()
         assert saved_text().strip() == "1", saved_text()
         clear_document()
-
-    set_option("ShowInterim", "True", "show_interim=on")
 
     with subtest("Esc while the candidate list is shown"):
         c = count("1 candidate(s)")
