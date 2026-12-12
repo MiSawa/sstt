@@ -26,6 +26,9 @@ use crate::{
 
 pub const NAME: &str = "dev.sstt.Daemon1";
 const WATCHDOG_PERIOD: Duration = Duration::from_millis(250);
+/// A reading that runs longer than this is aborted, so that a worker that hangs is killed and started again. A
+/// reading of the longest recording takes about 5 s.
+const READING_DEADLINE: Duration = Duration::from_secs(15);
 
 pub const PATH: &str = "/dev/sstt/Daemon1";
 const MAX_BEFORE_CHARS: usize = 500;
@@ -129,7 +132,7 @@ pub enum Input {
 }
 
 /// The readings of the recording so far, for the session that is recording. A worker holds one job waiting, so at
-/// most one reading is out at a transcriber, and none is ever aborted.
+/// most one reading is out at a transcriber. A reading is only aborted when it is over its deadline, never at a stop, a cancel or a start.
 #[derive(Default)]
 struct Readings {
     asked: bool,
@@ -521,6 +524,18 @@ async fn first_heard(
     transcribe(job, transcriber, audio, before).await
 }
 
+/// Waits for `work`; when it is still running after `limit`, calls `overdue` once and goes on waiting for it.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>, overdue: impl FnOnce()) -> T {
+    let mut work = std::pin::pin!(work);
+    match tokio::time::timeout(limit, work.as_mut()).await {
+        Ok(done) => done,
+        Err(_) => {
+            overdue();
+            work.await
+        }
+    }
+}
+
 /// Reads what the recording holds now. A copy of the audio is made off the event loop, and one with no speech in it
 /// is not read, as the final does not read it.
 async fn read_so_far(
@@ -536,7 +551,16 @@ async fn read_so_far(
         log::debug!("interim reading skipped: {seconds:.1} s of audio has no speech");
         return Ok(None);
     }
-    let text = transcriber.transcribe(job, samples, before).await?.text;
+    let reading = transcriber.transcribe(job, samples, before);
+    let text = within(READING_DEADLINE, reading, || {
+        log::warn!(
+            "an interim reading of {seconds:.1} s of audio is still running after {} s; aborting it",
+            READING_DEADLINE.as_secs()
+        );
+        transcriber.abort(job);
+    })
+    .await?
+    .text;
     log::debug!(
         "interim reading: {seconds:.1} s of audio, {} chars, {:.2} s",
         text.chars().count(),
@@ -754,5 +778,27 @@ mod tests {
             readings.heard(&recording(4), 4, "haas", text("ask not what")),
             Some((4, ":1.5".into(), String::new(), "ask not what".into()))
         );
+    }
+    #[tokio::test]
+    async fn work_that_ends_in_time_is_not_overdue() {
+        let overdue = std::cell::Cell::new(0);
+        let done = within(Duration::from_secs(5), async { 7 }, || overdue.set(1)).await;
+        assert_eq!((done, overdue.get()), (7, 0));
+    }
+
+    #[tokio::test]
+    async fn work_over_its_limit_is_called_overdue_once_and_still_awaited() {
+        let overdue = std::cell::Cell::new(0);
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            "late"
+        };
+        let started = std::time::Instant::now();
+        let done = within(Duration::from_millis(30), work, || {
+            overdue.set(overdue.get() + 1)
+        })
+        .await;
+        assert_eq!((done, overdue.get()), ("late", 1));
+        assert!(started.elapsed() >= Duration::from_millis(120));
     }
 }
