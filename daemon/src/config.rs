@@ -18,6 +18,8 @@ pub struct Http {
     pub language: String,
     pub api_key_file: Option<PathBuf>,
     pub prompt_max_bytes: usize,
+    pub connect_seconds: f64,
+    pub total_seconds: f64,
 }
 
 impl Default for Http {
@@ -28,6 +30,8 @@ impl Default for Http {
             language: "ja".into(),
             api_key_file: None,
             prompt_max_bytes: 600,
+            connect_seconds: 2.0,
+            total_seconds: 120.0,
         }
     }
 }
@@ -366,6 +370,8 @@ mod tests {
         assert_eq!(http.api_key_file, Some("/run/key".into()));
         assert_eq!(http.language, "ja");
         assert_eq!(http.prompt_max_bytes, 600);
+        assert_eq!(http.connect_seconds, 2.0);
+        assert_eq!(http.total_seconds, 120.0);
     }
 
     #[test]
