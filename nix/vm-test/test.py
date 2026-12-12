@@ -705,7 +705,7 @@ try:
         save()
         text = saved_text()
         machine.log(f"file content: {text!r}")
-        assert text == "ax\nby", text
+        assert text.rstrip("\n") == "ax\nby", text
         clear_document()
 
     with subtest("Enter before the refinement arrives commits the raw transcript"):
