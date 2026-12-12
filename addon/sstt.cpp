@@ -81,6 +81,9 @@ constexpr const char *kInterface = "dev.sstt.Daemon1";
 constexpr const char *kConfigFile = "conf/sstt.conf";
 constexpr uint64_t kCallTimeoutUsec = 5'000'000;
 constexpr uint64_t kAuxLifetimeUsec = 3'000'000;
+// How long before the last unreported caret move PRIMARY may have changed and
+// still be this field's selection.
+constexpr uint64_t kPrimaryLeadUsec = 300'000;
 constexpr size_t kContextBeforeChars = 500;
 constexpr size_t kContextAfterChars = 200;
 constexpr size_t kCandidateHeadChars = 40;
@@ -620,7 +623,10 @@ private:
           }
           xcbDisplay_ = name;
           primaryWatch_ = xcb_->call<fcitx::IXCBModule::addSelection>(
-              name, "PRIMARY", [this](xcb_atom_t) { readPrimary(); });
+              name, "PRIMARY", [this](xcb_atom_t) {
+                primaryChangedAt_ = fcitx::now(CLOCK_MONOTONIC);
+                readPrimary();
+              });
           SSTT_DEBUG() << "watching PRIMARY on " << name;
         });
   }
@@ -659,6 +665,7 @@ private:
     if (std::exchange(caretReported_, false) && !resetByPointer_) {
       return;
     }
+    caretMovedAt_ = fcitx::now(CLOCK_MONOTONIC);
     distrust(ic, "the caret moved without a surrounding text report (a mouse "
                  "selection, Ctrl+A, a click or a scroll)");
   }
@@ -688,15 +695,24 @@ private:
     const auto &surrounding = ic->surroundingText();
     const char *missing = nullptr;
     if (surroundingUpdated_.get() != ic) {
-      if (reportedSinceFocus_.get() == ic && primary_ && !primary_->empty()) {
+      // A drag changes PRIMARY just before its last caret move and a
+      // double-click just after it. Qt and Chromium keep PRIMARY when a click
+      // removes the selection, so a PRIMARY older than the last move is stale.
+      const bool fresh = primaryChangedAt_ + kPrimaryLeadUsec >= caretMovedAt_;
+      if (reportedSinceFocus_.get() == ic && primary_ && !primary_->empty() &&
+          fresh) {
         SSTT_DEBUG() << "selection taken from PRIMARY (" << distrusted_ << ")";
         return Selection{*primary_, false};
       }
       SSTT_DEBUG() << "no selection: " << distrusted_ << "; "
-                   << (reportedSinceFocus_.get() == ic
+                   << (reportedSinceFocus_.get() != ic
+                           ? "the field has never reported itself, so PRIMARY "
+                             "is not used"
+                       : !primary_ || primary_->empty()
                            ? primaryMissing_
-                           : "the field has never reported itself, so PRIMARY "
-                             "is not used");
+                           : "PRIMARY changed over 300 ms before the last "
+                             "unreported caret move, so it is an old "
+                             "selection");
       return std::nullopt;
     }
     if (!surrounding.isValid()) {
@@ -1013,6 +1029,8 @@ private:
   std::unique_ptr<fcitx::HandlerTableEntryBase> primaryRead_;
   std::optional<std::string> primary_;
   const char *primaryMissing_ = "PRIMARY has not changed since focus";
+  uint64_t primaryChangedAt_ = 0;
+  uint64_t caretMovedAt_ = 0;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, noticeMatch_, transcribingMatch_, instructionMatch_,
       startSlot_, stopSlot_;
