@@ -71,6 +71,9 @@ FCITX_CONFIGURATION(
         _("Rewrite when the hotkey is pressed over a selection"), true};
     Option<bool> showSource{this, "ShowSource",
                             _("Show where each candidate came from"), true};
+    Option<bool> showInterim{this, "ShowInterim",
+                             _("Show the text heard so far while recording"),
+                             true};
     Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::PushToTalk};
     Option<int, IntConstrain> tapMilliseconds{
         this, "TapMilliseconds",
@@ -104,6 +107,7 @@ constexpr uint32_t kPrimaryMaxWords = 4 * 1024 * 1024;
 constexpr size_t kContextBeforeChars = 500;
 constexpr size_t kContextAfterChars = 200;
 constexpr size_t kCandidateHeadChars = 40;
+constexpr size_t kInterimTailChars = 40;
 
 struct Idle {};
 
@@ -121,6 +125,8 @@ struct Session {
   fcitx::TrackableObjectReference<fcitx::InputContext> ic;
   uint64_t id;
   Kind kind;
+  // The text heard so far while recording; never logged.
+  std::string heard = {};
 };
 struct Recording : Session {
   bool latched;
@@ -593,6 +599,18 @@ std::string charSlice(const std::string &text, size_t from, size_t to) {
   return text.substr(offset(from), offset(to) - offset(from));
 }
 
+// The state text, then the last characters of what was heard so far.
+std::string withHeard(const std::string &state, const std::string &heard) {
+  const size_t length = fcitx::utf8::length(heard);
+  if (length == 0) {
+    return state;
+  }
+  if (length <= kInterimTailChars) {
+    return state + " " + heard;
+  }
+  return state + " …" + charSlice(heard, length - kInterimTailChars, length);
+}
+
 std::string displayOf(const std::string &text) {
   std::string head = charSlice(text, 0, kCandidateHeadChars);
   std::string shown;
@@ -708,6 +726,18 @@ public:
         kService, [this](const std::string &, const std::string &,
                          const std::string &owner) { onOwner(owner); });
 
+    interimMatch_ =
+        bus_->addMatch(fcitx::dbus::MatchRule("", kPath, kInterface, "Interim"),
+                       [this](fcitx::dbus::Message &msg) {
+                         if (!fromDaemon(msg)) {
+                           return true;
+                         }
+                         uint64_t session = 0;
+                         std::string stable, tail;
+                         msg >> session >> stable >> tail;
+                         onInterim(session, std::move(stable), std::move(tail));
+                         return true;
+                       });
     candidatesMatch_ = bus_->addMatch(
         fcitx::dbus::MatchRule("", kPath, kInterface, "Candidates"),
         [this](fcitx::dbus::Message &msg) {
@@ -880,7 +910,8 @@ private:
                  << fcitx::Key::keyListToString(*config_.rewriteHotkey)
                  << " rewrite_on_selection="
                  << (*config_.rewriteOnSelection ? "on" : "off")
-                 << " show_source=" << (*config_.showSource ? "on" : "off");
+                 << " show_source=" << (*config_.showSource ? "on" : "off")
+                 << " show_interim=" << (*config_.showInterim ? "on" : "off");
   }
 
   Session *active() {
@@ -1249,6 +1280,8 @@ private:
                            fcitx::dbus::Variant(std::string("rewrite")));
       context.emplace_back("selection",
                            fcitx::dbus::Variant(rewrite->selection));
+    } else if (*config_.showInterim) {
+      context.emplace_back("interim", fcitx::dbus::Variant(true));
     }
     start << context;
     startSlot_ = start.callAsync(
@@ -1264,9 +1297,11 @@ private:
     auto *recording = std::get_if<Recording>(&state_);
     const auto id = recording->id;
     auto *ic = recording->ic.get();
-    state_ = Transcribing{{recording->ic, id, recording->kind}};
+    Transcribing transcribing{{recording->ic, id, recording->kind}};
+    transcribing.heard = std::move(recording->heard);
+    state_ = std::move(transcribing);
     if (ic) {
-      showAux(ic, "文字起こし中…");
+      showState(ic, "文字起こし中…", std::get<Transcribing>(state_).heard);
     }
     return id;
   }
@@ -1319,6 +1354,23 @@ private:
     context.emplace_back("before", fcitx::dbus::Variant(std::move(before)));
     context.emplace_back("after", fcitx::dbus::Variant(std::move(after)));
     return context;
+  }
+
+  void onInterim(uint64_t session, std::string stable, std::string tail) {
+    auto *current = active();
+    if (!current || current->id != session || !current->ic.get() ||
+        std::holds_alternative<Choosing>(state_)) {
+      return;
+    }
+    current->heard = std::move(stable) + std::move(tail);
+    SSTT_DEBUG() << "session " << session << ": interim shown ("
+                 << fcitx::utf8::length(current->heard) << " chars)";
+    showAux(current->ic.get(),
+            withHeard(std::holds_alternative<Recording>(state_)
+                          ? "録音中…"
+                          : "文字起こし中…",
+                      current->heard),
+            false, true);
   }
 
   void onInstruction(uint64_t session, const std::string &instruction) {
@@ -1491,9 +1543,11 @@ private:
     }
     auto *ic = current->ic.get();
     if (std::holds_alternative<Recording>(state_)) {
-      showAux(ic, loading ? "録音中…（モデルを読み込み中）" : "録音中…");
+      showState(ic, loading ? "録音中…（モデルを読み込み中）" : "録音中…",
+                current->heard);
     } else if (std::holds_alternative<Transcribing>(state_)) {
-      showAux(ic, loading ? "モデルを読み込み中…" : "文字起こし中…");
+      showState(ic, loading ? "モデルを読み込み中…" : "文字起こし中…",
+                current->heard);
     }
   }
 
@@ -1518,6 +1572,13 @@ private:
       ic->updatePreedit();
       ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
+  }
+
+  // The state text is logged; what was heard is not.
+  void showState(fcitx::InputContext *ic, const std::string &state,
+                 const std::string &heard) {
+    SSTT_DEBUG() << "aux: " << state;
+    showAux(ic, withHeard(state, heard), false, true);
   }
 
   void showAux(fcitx::InputContext *ic, const std::string &text,
@@ -1577,7 +1638,7 @@ private:
   uint64_t reportedAt_ = 0;
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, noticeMatch_, pendingMatch_, transcribingMatch_,
-      instructionMatch_, labelMatch_, startSlot_, stopSlot_;
+      instructionMatch_, labelMatch_, interimMatch_, startSlot_, stopSlot_;
   std::unique_ptr<fcitx::EventSourceTime> auxTimer_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>>
       handlers_;
