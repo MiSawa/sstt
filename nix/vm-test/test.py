@@ -364,8 +364,8 @@ try:
         text = saved_text()
         machine.log(f"file content: {text!r}")
         assert "fellow Americans" in text and "country" in text, text
+        set_option("ShowInterim", "True", "show_interim=on")
 
-    # The cases below run with the readings off, so that none is in flight when they kill the worker or stop it.
     with subtest("Esc while recording"):
         clear_document()
         c = count("1 candidate(s)")
@@ -383,6 +383,9 @@ try:
         assert count("文字起こし中") == t
         save()
         assert saved_text() == "", saved_text()
+
+    # A reading that is busy cannot be cancelled, so a stopped worker is only recovered from when none is running.
+    set_option("ShowInterim", "False", "show_interim=off")
 
     with subtest("Esc while transcribing"):
         machine.succeed("pkill -STOP -f 'speech worker'")
@@ -412,6 +415,8 @@ try:
         save()
         assert saved_text().strip() == "1", saved_text()
         clear_document()
+
+    set_option("ShowInterim", "True", "show_interim=on")
 
     with subtest("Esc while the candidate list is shown"):
         c = count("1 candidate(s)")
