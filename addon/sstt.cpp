@@ -66,6 +66,24 @@ FCITX_CONFIGURATION(
         _("Rewrite hotkey"),
         {Key(FcitxKey_F9)},
         KeyListConstrain({KeyConstrainFlag::AllowModifierLess})};
+    KeyListOption nextCandidateKey{
+        this,
+        "NextCandidateKey",
+        _("Next candidate key"),
+        {Key(FcitxKey_space), Key(FcitxKey_Tab), Key(FcitxKey_Down),
+         Key(FcitxKey_n, KeyState::Ctrl)},
+        KeyListConstrain({KeyConstrainFlag::AllowModifierLess})};
+    KeyListOption prevCandidateKey{
+        this,
+        "PrevCandidateKey",
+        _("Previous candidate key"),
+        {Key(FcitxKey_Tab, KeyState::Shift), Key(FcitxKey_ISO_Left_Tab),
+         Key(FcitxKey_ISO_Left_Tab, KeyState::Shift), Key(FcitxKey_Up),
+         Key(FcitxKey_p, KeyState::Ctrl)},
+        KeyListConstrain({KeyConstrainFlag::AllowModifierLess})};
+    Option<bool> wrapCandidates{
+        this, "WrapCandidates",
+        _("Wrap from the last candidate to the first and back"), true};
     Option<bool> rewriteOnSelection{
         this, "RewriteOnSelection",
         _("Rewrite when the hotkey is pressed over a selection"), true};
@@ -911,7 +929,12 @@ private:
                  << " rewrite_on_selection="
                  << (*config_.rewriteOnSelection ? "on" : "off")
                  << " show_source=" << (*config_.showSource ? "on" : "off")
-                 << " show_interim=" << (*config_.showInterim ? "on" : "off");
+                 << " show_interim=" << (*config_.showInterim ? "on" : "off")
+                 << " wrap=" << (*config_.wrapCandidates ? "on" : "off")
+                 << " next="
+                 << fcitx::Key::keyListToString(*config_.nextCandidateKey)
+                 << " prev="
+                 << fcitx::Key::keyListToString(*config_.prevCandidateKey);
   }
 
   Session *active() {
@@ -1004,13 +1027,11 @@ private:
   }
 
   void onChoosingKey(Choosing &choosing, const fcitx::Key &key) {
-    const bool shift = key.states().test(fcitx::KeyState::Shift);
     if (isSym(key, {FcitxKey_Return, FcitxKey_KP_Enter})) {
       choose(choosing.index);
-    } else if (isSym(key, {FcitxKey_ISO_Left_Tab}) ||
-               (shift && isSym(key, {FcitxKey_Tab}))) {
+    } else if (key.checkKeyList(*config_.prevCandidateKey)) {
       move(choosing, -1);
-    } else if (isSym(key, {FcitxKey_space, FcitxKey_Tab})) {
+    } else if (key.checkKeyList(*config_.nextCandidateKey)) {
       forward(choosing);
     } else if (const int digit = digitOf(key); digit >= 0) {
       choose(static_cast<size_t>(digit));
@@ -1045,9 +1066,14 @@ private:
       return;
     }
     choosing.advance = false;
-    const auto last = static_cast<int>(choosing.candidates.size()) - 1;
-    const auto next =
-        std::clamp(static_cast<int>(choosing.index) + step, 0, last);
+    const auto count = static_cast<int>(choosing.candidates.size());
+    if (count == 0) {
+      return;
+    }
+    const auto target = static_cast<int>(choosing.index) + step;
+    const auto next = *config_.wrapCandidates
+                          ? (target + count) % count
+                          : std::clamp(target, 0, count - 1);
     const bool window = ic->inputPanel().candidateList() != nullptr;
     if (static_cast<size_t>(next) == choosing.index && window) {
       return;
