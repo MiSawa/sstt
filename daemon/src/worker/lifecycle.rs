@@ -619,6 +619,29 @@ mod tests {
     }
 
     #[test]
+    fn a_hung_reading_that_is_aborted_is_killed_after_the_grace_and_the_final_runs_on_a_new_worker()
+    {
+        const FINAL: Job = 7;
+        let reading = READING | 1;
+        let (state, _) = run(busy(reading, false, Some(FINAL)), Event::Abort(reading));
+        assert_eq!(state, busy(reading, true, Some(FINAL)));
+        let (state, actions) = run(state, Event::Timer(Timer::Cancel));
+        assert_eq!(state, starting(Some(FINAL)));
+        assert_eq!(
+            actions,
+            vec![
+                Action::Kill,
+                reply(reading, "cancelled"),
+                Action::Spawn,
+                Action::Disarm(Timer::Cancel)
+            ]
+        );
+        let (state, actions) = run(state, hello(protocol::PROTOCOL));
+        assert_eq!(state, busy(FINAL, false, None));
+        assert_eq!(actions, vec![Action::Send(FINAL)]);
+    }
+
+    #[test]
     fn cancel_asks_the_worker_and_arms_the_grace_timer() {
         assert_eq!(
             run(busy(1, false, None), Event::Abort(1)),
