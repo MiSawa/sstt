@@ -626,16 +626,17 @@ private:
   }
 
   void readPrimary() {
-    const auto generation = ++primaryGeneration_;
     primary_.reset();
     primaryMissing_ = "PRIMARY is still being read";
     primaryRead_ = xcb_->call<fcitx::IXCBModule::convertSelection>(
         xcbDisplay_, "PRIMARY", "",
-        [this, generation](xcb_atom_t, const char *data, size_t length) {
-          if (generation != primaryGeneration_) {
+        [this](xcb_atom_t, const char *data, size_t length) {
+          if (!data) {
+            primaryMissing_ = "PRIMARY could not be read as text (fcitx5 reads "
+                              "at most 1024 bytes of a selection)";
             return;
           }
-          primary_ = data ? std::string(data, length) : std::string();
+          primary_ = std::string(data, length);
           primaryMissing_ = "PRIMARY is empty";
         });
   }
@@ -644,7 +645,6 @@ private:
   // field no longer selects, so only a change after focus and after our own
   // commit counts.
   void forgetPrimary(const char *why) {
-    ++primaryGeneration_;
     primary_.reset();
     primaryRead_.reset();
     primaryMissing_ = why;
@@ -1011,7 +1011,6 @@ private:
   std::unique_ptr<fcitx::HandlerTableEntry<fcitx::XCBSelectionNotifyCallback>>
       primaryWatch_;
   std::unique_ptr<fcitx::HandlerTableEntryBase> primaryRead_;
-  uint64_t primaryGeneration_ = 0;
   std::optional<std::string> primary_;
   const char *primaryMissing_ = "PRIMARY has not changed since focus";
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
