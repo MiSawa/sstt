@@ -194,6 +194,11 @@ impl Transcriber {
         }
     }
 
+    /// Only a worker is read again while the user speaks; a request to a server costs the audio each time.
+    pub fn is_worker(&self) -> bool {
+        matches!(self, Self::Worker(..))
+    }
+
     pub fn want(&self) {
         if let Self::Worker(worker, _) = self {
             worker.want();

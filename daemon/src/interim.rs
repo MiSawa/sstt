@@ -121,6 +121,11 @@ impl Interim {
         samples_now <= LONGEST && samples_now.saturating_sub(self.last_len) >= step
     }
 
+    /// Whether `latest` is not the text the last reading gave.
+    pub fn is_new(&self, latest: &str) -> bool {
+        self.previous != latest
+    }
+
     /// A reading of `samples` samples begins.
     pub fn begin(&mut self, samples: usize) {
         self.last_len = samples;

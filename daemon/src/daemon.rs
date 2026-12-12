@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use tokio::{
@@ -10,8 +14,9 @@ use tokio::{
 use zbus::{Connection, OwnedVariant, interface, message::Header};
 
 use crate::{
-    audio::{Recorder, Source, has_speech},
+    audio::{Recorder, Source, TARGET_RATE, Tap, has_speech},
     config::{self, SttEntry},
+    interim::Interim,
     llm,
     scores::Store,
     session::{Action, Audio, Context, Event, Heard, Kind, Selection, Signal, State, step},
@@ -32,6 +37,13 @@ fn text_of(context: &HashMap<String, OwnedVariant>, key: &str) -> String {
         .and_then(|v| <&str>::try_from(v).ok())
         .unwrap_or_default()
         .to_owned()
+}
+
+fn flag_of(context: &HashMap<String, OwnedVariant>, key: &str) -> bool {
+    context
+        .get(key)
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or_default()
 }
 
 fn kind_of(context: &HashMap<String, OwnedVariant>) -> Kind {
@@ -75,6 +87,7 @@ impl Interface {
             id: session,
             owner,
             kind: kind_of(&context),
+            interim: flag_of(&context, "interim"),
         });
     }
 
@@ -100,8 +113,122 @@ impl Interface {
 
 /// What the loop is told; a start needs the order of the transcriptions, which only the loop can compute.
 pub enum Input {
-    Start { id: u64, owner: String, kind: Kind },
+    Start {
+        id: u64,
+        owner: String,
+        kind: Kind,
+        interim: bool,
+    },
     Event(Event),
+    /// A reading of the recording so far ended; `Ok(None)` when it held no speech.
+    Reading {
+        session: u64,
+        name: String,
+        outcome: Result<Option<String>>,
+    },
+}
+
+/// Job ids of the readings, which never meet the ids of the sessions the final transcriptions use.
+const READING_JOBS: Job = 1 << 63;
+
+/// The readings of the recording so far, for the session that is recording. A worker holds one job waiting, so at
+/// most one reading is out at a transcriber, and none is ever aborted.
+#[derive(Default)]
+struct Readings {
+    asked: bool,
+    session: u64,
+    interim: Interim,
+    out: HashSet<String>,
+    jobs: u64,
+}
+
+impl Readings {
+    fn begin(&mut self, session: u64, asked: bool) {
+        self.asked = asked;
+        self.session = session;
+        self.interim = Interim::default();
+    }
+
+    /// Reads the recording so far when one is due, on the first transcription of the session, and only while the
+    /// session is recording: a final that waits at the worker is never replaced by a reading.
+    fn start(
+        &mut self,
+        state: &State,
+        recorder: &Recorder,
+        transcribers: &HashMap<String, Arc<Transcriber>>,
+        ready: &Option<watch::Receiver<bool>>,
+        events: &Events,
+    ) {
+        let State::Recording {
+            id,
+            kind: Kind::Dictate(context),
+            order,
+            ..
+        } = state
+        else {
+            return;
+        };
+        let name = &order[0];
+        let transcriber = &transcribers[name];
+        if !self.asked
+            || *id != self.session
+            || !transcriber.is_worker()
+            || !is_ready(ready)
+            || self.out.contains(name)
+        {
+            return;
+        }
+        let tap = recorder.tap();
+        let samples = tap.len_16k();
+        if !self.interim.due(samples) {
+            return;
+        }
+        self.interim.begin(samples);
+        self.jobs += 1;
+        let job = READING_JOBS | self.jobs;
+        self.out.insert(name.clone());
+        let (session, name) = (*id, name.clone());
+        let (transcriber, events) = (transcriber.clone(), events.clone());
+        let before = context.before.clone();
+        tokio::spawn(async move {
+            let outcome = read_so_far(job, tap, &transcriber, &before).await;
+            events.send_input(Input::Reading {
+                session,
+                name,
+                outcome,
+            });
+        });
+    }
+
+    /// What a reading heard, as the agreed beginning and the rest, when it is still of use.
+    fn heard(
+        &mut self,
+        state: &State,
+        session: u64,
+        name: &str,
+        outcome: Result<Option<String>>,
+    ) -> Option<(u64, String, String, String)> {
+        self.out.remove(name);
+        let text = match outcome {
+            Ok(Some(text)) => text,
+            Ok(None) => return None,
+            Err(e) => {
+                log::debug!("an interim reading by {name} failed: {e:#}");
+                return None;
+            }
+        };
+        let owner = match state {
+            State::Recording { id, owner, .. } | State::Transcribing { id, owner, .. }
+                if *id == session && session == self.session =>
+            {
+                owner
+            }
+            _ => return None,
+        };
+        let changed = self.interim.is_new(&text);
+        let (stable, tail) = self.interim.heard(text);
+        changed.then_some((session, owner.clone(), stable, tail))
+    }
 }
 
 struct Running {
@@ -149,6 +276,7 @@ pub async fn serve(
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut ready: Option<watch::Receiver<bool>> = None;
+    let mut readings = Readings::default();
     loop {
         let input = tokio::select! {
             input = inbox.recv() => match input {
@@ -165,6 +293,7 @@ pub async fn serve(
                     } else if recorder.silent_for(limits.silence_seconds) {
                         Input::Event(Event::SilenceDetected { id })
                     } else {
+                        readings.start(&state, recorder, &transcribers, &ready, &events);
                         continue;
                     }
                 }
@@ -184,9 +313,27 @@ pub async fn serve(
                 continue;
             }
         };
+        if let Input::Reading {
+            session,
+            name,
+            outcome,
+        } = input
+        {
+            if let Some((id, owner, stable, tail)) = readings.heard(&state, session, &name, outcome)
+            {
+                emit_interim(&connection, &owner, id, stable, tail).await;
+            }
+            continue;
+        }
         let starting = matches!(input, Input::Start { .. });
         let event = match input {
-            Input::Start { id, owner, kind } => {
+            Input::Start {
+                id,
+                owner,
+                kind,
+                interim,
+            } => {
+                readings.begin(id, interim && matches!(kind, Kind::Dictate(_)));
                 let order = config::order(&entries, |name| scores.score(name));
                 let first = &transcribers[&order[0]];
                 first.want();
@@ -202,6 +349,7 @@ pub async fn serve(
                 }
             }
             Input::Event(event) => event,
+            Input::Reading { .. } => continue,
         };
         let (next, actions) = step(state.clone(), event);
         let id = session_id(&next);
@@ -340,6 +488,10 @@ impl Events {
         let _ = self.0.send(Input::Event(event));
     }
 
+    fn send_input(&self, input: Input) {
+        let _ = self.0.send(input);
+    }
+
     fn heard(&self, id: u64, name: String, outcome: Result<Heard>) {
         if let Err(e) = &outcome {
             log::warn!("the transcription {name} failed: {e:#}");
@@ -370,6 +522,30 @@ async fn first_heard(
         });
     }
     transcribe(job, transcriber, audio, before).await
+}
+
+/// Reads what the recording holds now. A copy of the audio is made off the event loop, and one with no speech in it
+/// is not read, as the final does not read it.
+async fn read_so_far(
+    job: Job,
+    tap: Tap,
+    transcriber: &Transcriber,
+    before: &str,
+) -> Result<Option<String>> {
+    let started = Instant::now();
+    let samples = tokio::task::spawn_blocking(move || tap.snapshot()).await??;
+    let seconds = samples.len() as f64 / f64::from(TARGET_RATE);
+    if !has_speech(&samples) {
+        log::debug!("interim reading skipped: {seconds:.1} s of audio has no speech");
+        return Ok(None);
+    }
+    let text = transcriber.transcribe(job, samples, before).await?.text;
+    log::debug!(
+        "interim reading: {seconds:.1} s of audio, {} chars, {:.2} s",
+        text.chars().count(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Some(text))
 }
 
 async fn transcribe(
@@ -413,6 +589,15 @@ fn session(state: &State) -> Option<(u64, String)> {
 
 fn is_ready(ready: &Option<watch::Receiver<bool>>) -> bool {
     ready.as_ref().is_none_or(|r| *r.borrow())
+}
+
+async fn emit_interim(connection: &Connection, to: &str, id: u64, stable: String, tail: String) {
+    if let Err(e) = connection
+        .emit_signal(Some(to), PATH, NAME, "Interim", &(id, stable, tail))
+        .await
+    {
+        log::warn!("emitting a signal to {to} failed: {e}");
+    }
 }
 
 async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
@@ -460,5 +645,117 @@ async fn emit(connection: &Connection, to: &str, id: u64, signal: Signal) {
     };
     if let Err(e) = result {
         log::warn!("emitting a signal to {to} failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recording(id: u64) -> State {
+        State::Recording {
+            id,
+            owner: ":1.5".into(),
+            kind: Kind::Dictate(Context::default()),
+            order: vec!["haas".into()],
+        }
+    }
+
+    fn transcribing(id: u64) -> State {
+        State::Transcribing {
+            id,
+            owner: ":1.5".into(),
+            kind: Kind::Dictate(Context::default()),
+            order: vec!["haas".into()],
+        }
+    }
+
+    fn readings(session: u64) -> Readings {
+        let mut readings = Readings::default();
+        readings.begin(session, true);
+        readings.out.insert("haas".into());
+        readings
+    }
+
+    fn text(s: &str) -> Result<Option<String>> {
+        Ok(Some(s.into()))
+    }
+
+    #[test]
+    fn a_reading_while_recording_or_transcribing_is_sent_to_the_owner_and_frees_the_transcriber() {
+        for state in [recording(3), transcribing(3)] {
+            let mut readings = readings(3);
+            assert_eq!(
+                readings.heard(&state, 3, "haas", text("ask not")),
+                Some((3, ":1.5".into(), String::new(), "ask not".into()))
+            );
+            assert!(readings.out.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reading_of_another_session_or_a_finished_one_is_dropped_but_frees_the_transcriber() {
+        for (state, session) in [
+            (recording(4), 3),
+            (State::Idle, 3),
+            (
+                State::Rewriting {
+                    id: 3,
+                    owner: ":1.5".into(),
+                },
+                3,
+            ),
+        ] {
+            let mut readings = readings(3);
+            assert_eq!(
+                readings.heard(&state, session, "haas", text("ask not")),
+                None
+            );
+            assert!(readings.out.is_empty());
+        }
+        let mut readings = readings(4);
+        assert_eq!(readings.heard(&recording(3), 3, "haas", text("old")), None);
+    }
+
+    #[test]
+    fn a_failed_or_silent_reading_sends_nothing_and_frees_the_transcriber() {
+        for outcome in [
+            Ok(None),
+            Err(anyhow::anyhow!("superseded by a newer request")),
+        ] {
+            let mut readings = readings(3);
+            assert_eq!(readings.heard(&recording(3), 3, "haas", outcome), None);
+            assert!(readings.out.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reading_that_gives_the_same_text_again_sends_nothing() {
+        let mut readings = readings(3);
+        let state = recording(3);
+        assert!(
+            readings
+                .heard(&state, 3, "haas", text("ask not what"))
+                .is_some()
+        );
+        assert_eq!(
+            readings.heard(&state, 3, "haas", text("ask not what")),
+            None
+        );
+        assert_eq!(
+            readings.heard(&state, 3, "haas", text("ask not what you")),
+            Some((3, ":1.5".into(), "ask not what".into(), " you".into()))
+        );
+    }
+
+    #[test]
+    fn a_new_session_starts_with_no_earlier_reading() {
+        let mut readings = readings(3);
+        readings.heard(&recording(3), 3, "haas", text("ask not what"));
+        readings.begin(4, true);
+        assert_eq!(
+            readings.heard(&recording(4), 4, "haas", text("ask not what")),
+            Some((4, ":1.5".into(), String::new(), "ask not what".into()))
+        );
     }
 }
