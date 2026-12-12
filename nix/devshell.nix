@@ -33,7 +33,10 @@
             }
             {
               name = "PKG_CONFIG_PATH";
-              value = lib.makeSearchPath "lib/pkgconfig" [ (lib.getDev pkgs.alsa-lib) ];
+              value = lib.makeSearchPath "lib/pkgconfig" [
+                (lib.getDev pkgs.alsa-lib)
+                (lib.getDev pkgs.libxcb)
+              ];
             }
             {
               # The system ALSA config routes "default" to PipeWire, and nixpkgs' libasound does not ship that plugin.
