@@ -21,7 +21,7 @@ use crate::{
     scores::Store,
     session::{Action, Audio, Context, Event, Heard, Kind, Selection, Signal, State, step},
     stt::Transcriber,
-    worker::{Job, Stop},
+    worker::{Job, READING, Stop},
 };
 
 pub const NAME: &str = "dev.sstt.Daemon1";
@@ -128,9 +128,6 @@ pub enum Input {
     },
 }
 
-/// Job ids of the readings, which never meet the ids of the sessions the final transcriptions use.
-const READING_JOBS: Job = 1 << 63;
-
 /// The readings of the recording so far, for the session that is recording. A worker holds one job waiting, so at
 /// most one reading is out at a transcriber, and none is ever aborted.
 #[derive(Default)]
@@ -185,7 +182,7 @@ impl Readings {
         }
         self.interim.begin(samples);
         self.jobs += 1;
-        let job = READING_JOBS | self.jobs;
+        let job = READING | self.jobs;
         self.out.insert(name.clone());
         let (session, name) = (*id, name.clone());
         let (transcriber, events) = (transcriber.clone(), events.clone());

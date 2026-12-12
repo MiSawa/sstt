@@ -4,6 +4,10 @@ use super::protocol::{self, ModelInfo, Transcript};
 
 pub type Job = u64;
 
+/// Job ids of the readings of a recording so far, which never meet the ids of the sessions that the final
+/// transcriptions use. A reading waits behind the job at the worker and never takes the place of one that is not a reading.
+pub const READING: Job = 1 << 63;
+
 pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
@@ -109,8 +113,15 @@ fn reply(job: Job, message: &str) -> Action {
 }
 
 fn replace_pending(slot: &mut Option<Job>, job: Job, actions: &mut Vec<Action>) {
-    if let Some(old) = slot.replace(job) {
-        actions.push(reply(old, "superseded by a newer request"));
+    match *slot {
+        Some(old) if job & READING != 0 && old & READING == 0 => {
+            actions.push(reply(job, "superseded by a newer request"));
+        }
+        Some(old) => {
+            *slot = Some(job);
+            actions.push(reply(old, "superseded by a newer request"));
+        }
+        None => *slot = Some(job),
     }
 }
 
@@ -546,15 +557,15 @@ mod tests {
 
     #[test]
     fn a_final_submitted_while_a_reading_is_busy_waits_and_runs_next_without_a_kill() {
-        const READING: Job = (1 << 63) | 1;
         const FINAL: Job = 7;
-        let (state, actions) = run(busy(READING, false, None), Event::Submit(FINAL));
-        assert_eq!(state, busy(READING, false, Some(FINAL)));
+        let reading = READING | 1;
+        let (state, actions) = run(busy(reading, false, None), Event::Submit(FINAL));
+        assert_eq!(state, busy(reading, false, Some(FINAL)));
         assert_eq!(actions, vec![]);
         let (state, actions) = run(
             state,
             Event::Finished {
-                job: READING,
+                job: reading,
                 outcome: Ok("text".into()),
             },
         );
@@ -563,7 +574,7 @@ mod tests {
             actions,
             vec![
                 Action::Reply {
-                    job: READING,
+                    job: reading,
                     outcome: Ok("text".into())
                 },
                 Action::Send(FINAL)
@@ -573,14 +584,40 @@ mod tests {
 
     #[test]
     fn a_final_replaces_a_reading_that_waits_and_cancels_nothing() {
-        const READING: Job = (1 << 63) | 2;
-        let (state, actions) = run(busy(5, false, Some(READING)), Event::Submit(7));
+        let waiting = READING | 2;
+        let (state, actions) = run(busy(5, false, Some(waiting)), Event::Submit(7));
         assert_eq!(state, busy(5, false, Some(7)));
         assert_eq!(
             actions,
-            vec![reply(READING, "superseded by a newer request")]
+            vec![reply(waiting, "superseded by a newer request")]
         );
     }
+
+    #[test]
+    fn a_reading_never_replaces_a_final_that_waits() {
+        let reading = READING | 3;
+        for state in [
+            busy(5, false, Some(7)),
+            busy(5, true, Some(7)),
+            starting(Some(7)),
+        ] {
+            let (next, actions) = run(state.clone(), Event::Submit(reading));
+            assert_eq!(next, state);
+            assert_eq!(
+                actions,
+                vec![reply(reading, "superseded by a newer request")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_reading_replaces_a_reading_that_waits() {
+        let (old, new) = (READING | 3, READING | 4);
+        let (state, actions) = run(busy(5, false, Some(old)), Event::Submit(new));
+        assert_eq!(state, busy(5, false, Some(new)));
+        assert_eq!(actions, vec![reply(old, "superseded by a newer request")]);
+    }
+
     #[test]
     fn cancel_asks_the_worker_and_arms_the_grace_timer() {
         assert_eq!(
