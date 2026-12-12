@@ -180,6 +180,13 @@ def transcriptions_asked():
     return len(machine.succeed("cat /tmp/mock-transcriptions.jsonl 2>/dev/null || true").splitlines())
 
 
+def interim_readings():
+    return [
+        (float(audio), int(chars), float(decode))
+        for audio, chars, decode in re.findall(r"interim reading: ([\d.]+) s of audio, (\d+) chars, ([\d.]+) s", journal())
+    ]
+
+
 def pointer_events(*events):
     qmp = machine.qmp_client
     assert qmp is not None
@@ -309,6 +316,56 @@ try:
         save()
         assert saved_text() == "", saved_text()
 
+    with subtest("while recording the daemon reads the recording again and the candidate is the whole recording"):
+        clear_document()
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        read = len(interim_readings())
+        shown = count("interim shown")
+        c = count("1 candidate(s)")
+        n = count("aux: 録音中…")
+        hold_f8(5000)
+        wait_log("aux: 録音中…", n, "recording")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        readings = interim_readings()[read:]
+        machine.log(f"interim readings (audio s, chars, decode s): {readings}")
+        machine.log(f"interim shown: {count('interim shown') - shown}")
+        assert len(readings) >= 2, f"fewer than two readings in 5 s of recording: {readings}"
+        lengths = [audio for audio, _, _ in readings]
+        assert lengths == sorted(set(lengths)), f"the audio of the readings does not grow: {readings}"
+        assert count("interim shown") > shown, "no interim text was shown"
+        time.sleep(0.5)
+        machine.send_key("1")
+        time.sleep(0.5)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "country" in text, text
+        j = journal()
+        for secret in ["fellow", "Americans", "country"]:
+            assert secret not in j, secret
+
+    with subtest("with ShowInterim off the recording is not read again"):
+        clear_document()
+        set_option("ShowInterim", "False", "show_interim=off")
+        machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
+        read = count("interim reading")
+        shown = count("interim shown")
+        c = count("1 candidate(s)")
+        n = count("aux: 録音中…")
+        hold_f8(3000)
+        wait_log("aux: 録音中…", n, "recording")
+        wait_log("1 candidate(s)", c, "candidate shown", 900)
+        assert count("interim reading") == read, "a reading was made"
+        assert count("interim shown") == shown
+        time.sleep(0.5)
+        machine.send_key("1")
+        time.sleep(0.5)
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert "fellow Americans" in text and "country" in text, text
+
+    # The cases below run with the readings off, so that none is in flight when they kill the worker or stop it.
     with subtest("Esc while recording"):
         clear_document()
         c = count("1 candidate(s)")
