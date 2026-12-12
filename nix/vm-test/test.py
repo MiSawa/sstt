@@ -646,6 +646,68 @@ try:
         for secret in ["ZQMOCKSTT", "fellow", "REFINED", "Americans"]:
             assert secret not in raw, secret
 
+    def candidate_walk(keys, expect):
+        clear_document()
+        set_llm("ok")
+        added = count("candidate added (total 2)")
+        mock_added = count("candidate added (total 3)")
+        c = count("1 candidate(s)")
+        from_mock = count("from mock")
+        dictate(jfk_head, 800)
+        wait_log("1 candidate(s)", c, "raw candidate shown", 900)
+        wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
+        machine.send_key("spc")
+        wait_log("candidate added (total 3)", mock_added, "the other transcription appended", 60)
+        wait_log("from mock", from_mock, "the candidate from mock labelled", 30)
+        for key in keys:
+            machine.send_key(key)
+            time.sleep(0.3)
+        machine.send_key("ret")
+        time.sleep(0.5)
+        save()
+        text = saved_text().strip()
+        machine.log(f"{keys}: {text!r}")
+        if expect == "raw":
+            assert "fellow" in text and "REFINED" not in text and "ZQMOCKSTT" not in text, (keys, text)
+        else:
+            assert text == expect, (keys, text)
+
+    # The list is raw, REFINED, ZQMOCKSTT and Space has just moved to REFINED.
+    mock = "ZQMOCKSTT other words"
+    with subtest("Down and Ctrl+N move to the next candidate, Up and Ctrl+P to the previous one"):
+        candidate_walk(["down"], mock)
+        candidate_walk(["ctrl-n"], mock)
+        candidate_walk(["up"], "raw")
+        candidate_walk(["ctrl-p"], "raw")
+        candidate_walk(["tab", "shift-tab", "tab"], mock)
+
+    with subtest("the list wraps from the last candidate to the first and back"):
+        candidate_walk(["down", "down"], "raw")
+        candidate_walk(["up", "up"], mock)
+
+    with subtest("with WrapCandidates off the list stops at both ends"):
+        set_option("WrapCandidates", "False", "wrap=off")
+        try:
+            candidate_walk(["down", "down", "down"], mock)
+            candidate_walk(["up", "up", "up"], "raw")
+        finally:
+            set_option("WrapCandidates", "True", "wrap=on")
+
+    with subtest("Up and Down reach the editor when no candidate is shown"):
+        clear_document()
+        machine.send_key("a")
+        machine.send_key("ret")
+        machine.send_key("b")
+        machine.send_key("up")
+        machine.send_key("x")
+        machine.send_key("down")
+        machine.send_key("y")
+        save()
+        text = saved_text()
+        machine.log(f"file content: {text!r}")
+        assert text == "ax\nby", text
+        clear_document()
+
     with subtest("Enter before the refinement arrives commits the raw transcript"):
         clear_document()
         set_llm("delay")
