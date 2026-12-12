@@ -1,8 +1,9 @@
 use std::{
     io::Cursor,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -80,6 +81,16 @@ pub fn encode_wav(samples_16k: &[f32]) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
+/// How many samples at 16 kHz a WAV file holds, when its header says.
+fn wav_len_16k(path: &Path) -> Option<usize> {
+    let reader = hound::WavReader::open(path).ok()?;
+    let spec = reader.spec();
+    Some(
+        (u64::from(reader.duration()) * u64::from(TARGET_RATE) / u64::from(spec.sample_rate))
+            as usize,
+    )
+}
+
 /// Reads a WAV file as mono samples at 16 kHz.
 pub fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
     let mut reader =
@@ -104,7 +115,53 @@ pub fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
 
 pub enum Source {
     Mic,
-    Wav(std::path::PathBuf),
+    Wav(PathBuf),
+}
+
+/// A cheap handle on the audio a recorder has so far, which a reading takes a copy of away from the event loop.
+#[derive(Clone)]
+pub enum Tap {
+    Mic {
+        buffer: Samples,
+        rate: u32,
+    },
+    /// A file is played at the speed of the clock: `snapshot` holds what has played since `since`.
+    Wav {
+        path: PathBuf,
+        since: Instant,
+        total: Option<usize>,
+    },
+}
+
+impl Tap {
+    /// How many samples at 16 kHz `snapshot` would hold now, without copying them.
+    pub fn len_16k(&self) -> usize {
+        match self {
+            Self::Mic { buffer, rate } => {
+                (buffer.lock().unwrap().len() as u64 * u64::from(TARGET_RATE) / u64::from(*rate))
+                    as usize
+            }
+            Self::Wav { since, total, .. } => {
+                let played = (since.elapsed().as_secs_f64() * f64::from(TARGET_RATE)) as usize;
+                total.map_or(played, |total| played.min(total))
+            }
+        }
+    }
+
+    /// The audio so far as mono samples at 16 kHz. It copies and resamples, so it blocks.
+    pub fn snapshot(&self) -> Result<Vec<f32>> {
+        match self {
+            Self::Mic { buffer, rate } => {
+                let mono = buffer.lock().unwrap().clone();
+                resample_to_target(&mono, *rate)
+            }
+            Self::Wav { path, .. } => {
+                let mut samples = read_wav_16k(path)?;
+                samples.truncate(self.len_16k());
+                Ok(samples)
+            }
+        }
+    }
 }
 
 pub enum Recorder {
@@ -114,13 +171,21 @@ pub enum Recorder {
         buffer: Samples,
         rate: u32,
     },
-    Wav(std::path::PathBuf),
+    Wav {
+        path: PathBuf,
+        since: Instant,
+        total: Option<usize>,
+    },
 }
 
 impl Recorder {
     pub fn open(source: &Source) -> Result<Self> {
         match source {
-            Source::Wav(path) => Ok(Self::Wav(path.clone())),
+            Source::Wav(path) => Ok(Self::Wav {
+                path: path.clone(),
+                since: Instant::now(),
+                total: wav_len_16k(path),
+            }),
             Source::Mic => {
                 let (stop, stop_rx) = mpsc::channel();
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -141,17 +206,32 @@ impl Recorder {
     /// A WAV source has no live audio and is never silent.
     pub fn silent_for(&self, seconds: f64) -> bool {
         match self {
-            Self::Wav(_) => false,
+            Self::Wav { .. } => false,
             Self::Mic { buffer, rate, .. } => {
                 tail_is_silent(&buffer.lock().unwrap(), *rate, seconds)
             }
         }
     }
 
+    pub fn tap(&self) -> Tap {
+        match self {
+            Self::Wav { path, since, total } => Tap::Wav {
+                path: path.clone(),
+                since: *since,
+                total: *total,
+            },
+            Self::Mic { buffer, rate, .. } => Tap::Mic {
+                buffer: buffer.clone(),
+                rate: *rate,
+            },
+        }
+    }
+
     /// Closes the device and returns what was captured as mono samples at 16 kHz.
+    /// A WAV source returns the whole file, however long it has played.
     pub fn finish(self) -> Result<Vec<f32>> {
         match self {
-            Self::Wav(path) => read_wav_16k(&path),
+            Self::Wav { path, .. } => read_wav_16k(&path),
             Self::Mic { stop, thread, .. } => {
                 let _ = stop.send(());
                 let (mono, rate) = thread
@@ -289,5 +369,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(back.len(), samples.len());
         assert!(back.iter().zip(&samples).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
+
+    fn wav_file(name: &str, samples: &[f32]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sstt-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.wav");
+        std::fs::write(&path, encode_wav(samples).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_wav_source_plays_at_the_speed_of_the_clock_but_finishes_whole() {
+        let path = wav_file("paced", &tone(16_000, 3.0, 0.4));
+        let recorder = Recorder::Wav {
+            path: path.clone(),
+            since: Instant::now() - std::time::Duration::from_millis(1500),
+            total: wav_len_16k(&path),
+        };
+        assert_eq!(wav_len_16k(&path), Some(48_000));
+        let tap = recorder.tap();
+        let len = tap.snapshot().unwrap().len();
+        assert!((24_000..24_000 + 1_600).contains(&len), "len {len}");
+        assert!(tap.len_16k() >= 24_000);
+        assert_eq!(recorder.finish().unwrap().len(), 48_000);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_wav_snapshot_stops_at_the_end_of_the_file() {
+        let path = wav_file("end", &tone(16_000, 1.0, 0.4));
+        let tap = Tap::Wav {
+            path: path.clone(),
+            since: Instant::now() - std::time::Duration::from_secs(30),
+            total: wav_len_16k(&path),
+        };
+        assert_eq!(tap.len_16k(), 16_000);
+        assert_eq!(tap.snapshot().unwrap().len(), 16_000);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_mic_snapshot_is_resampled_and_leaves_the_buffer_alone() {
+        let buffer: Samples = Arc::new(Mutex::new(tone(48_000, 1.0, 0.5)));
+        let tap = Tap::Mic {
+            buffer: buffer.clone(),
+            rate: 48_000,
+        };
+        assert_eq!(tap.len_16k(), 16_000);
+        let len = tap.snapshot().unwrap().len();
+        assert!((len as i64 - 16_000).abs() < 64, "len {len}");
+        assert_eq!(buffer.lock().unwrap().len(), 48_000);
     }
 }
