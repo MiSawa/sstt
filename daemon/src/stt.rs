@@ -50,6 +50,23 @@ pub fn endpoint(base_url: &str) -> String {
     format!("{}/audio/transcriptions", base_url.trim_end_matches('/'))
 }
 
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+fn seconds(value: f64) -> Duration {
+    Duration::try_from_secs_f64(value).unwrap_or(Duration::ZERO)
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
+fn is_connect_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(reqwest::Error::is_connect)
+}
+
 pub struct HttpClient {
     http: reqwest::Client,
     config: Http,
@@ -68,7 +85,10 @@ impl HttpClient {
             })
             .transpose()?;
         Ok(Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(seconds(config.connect_seconds))
+                .timeout(seconds(config.total_seconds))
+                .build()?,
             config,
             api_key,
         })
@@ -98,6 +118,24 @@ impl HttpClient {
     }
 
     async fn send(
+        &self,
+        wav: &[u8],
+        prompt: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, String)> {
+        let first = self.send_once(wav, prompt).await;
+        let transient = match &first {
+            Ok((status, _)) => is_transient_status(*status),
+            Err(error) => is_connect_error(error),
+        };
+        if !transient {
+            return first;
+        }
+        log::warn!("the transcription server did not take the request; retrying once");
+        tokio::time::sleep(RETRY_DELAY).await;
+        self.send_once(wav, prompt).await
+    }
+
+    async fn send_once(
         &self,
         wav: &[u8],
         prompt: Option<&str>,
@@ -450,5 +488,84 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("400"));
         assert_eq!(*seen.lock().unwrap(), [true, false]);
+    }
+
+    fn client_with(config: Http) -> HttpClient {
+        HttpClient::new(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_fails_within_total_seconds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = client_with(Http {
+            base_url,
+            total_seconds: 0.3,
+            ..Http::default()
+        })
+        .transcribe(vec![0; 4], "x", &[])
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(format!("{error:#}").contains("send transcription request"));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_503_is_retried_once_and_then_succeeds() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (url, seen) = serve(|_| {
+            if CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (503, "busy")
+            } else {
+                (200, "{\"text\":\"ok\"}")
+            }
+        })
+        .await;
+        let text = client(url, 0)
+            .transcribe(vec![0; 4], "x", &[])
+            .await
+            .unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_503_that_persists_is_tried_twice() {
+        let (url, seen) = serve(|_| (503, "busy")).await;
+        let error = client(url, 0)
+            .transcribe(vec![0; 4], "x", &[])
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("503"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_tried_again_after_a_pause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let started = std::time::Instant::now();
+        assert!(
+            client(base_url, 0)
+                .transcribe(vec![0; 4], "x", &[])
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() >= RETRY_DELAY);
     }
 }
