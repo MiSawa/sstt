@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <dbus_public.h>
+#include <xcb_public.h>
 
 namespace fcitx {
 
@@ -244,6 +245,7 @@ public:
     }
 
     reloadConfig();
+    watchPrimary();
 
     using fcitx::EventType;
     handlers_.emplace_back(instance_->watchEvent(
@@ -403,6 +405,7 @@ public:
     ic->commitString(text);
     distrust(ic, "the field has not reported its surrounding text since the "
                  "last commit");
+    forgetPrimary("PRIMARY has not changed since the last commit");
     return true;
   }
 
@@ -585,15 +588,66 @@ private:
     reportedBy_ = ic->watch();
     reportedStale_ = false;
     surroundingUpdated_ = ic->watch();
+    reportedSinceFocus_ = ic->watch();
     caretReported_ = caretReported_ || !echo;
   }
 
   void onFocusIn(fcitx::InputContext *ic) {
     surroundingUpdated_ = {};
+    reportedSinceFocus_ = {};
     distrusted_ = "the field has not reported its surrounding text since focus";
+    forgetPrimary("PRIMARY has not changed since focus");
     caret_ = ic->cursorRect();
     caretReported_ = true;
     resetByPointer_ = false;
+  }
+
+  // GNOME Text Editor never reports a mouse or Ctrl+A selection as surrounding
+  // text, but GNOME hands it to the XWayland PRIMARY, which fcitx5's xcb
+  // module can read. Each change is read at once, so the hotkey need not wait.
+  void watchPrimary() {
+    xcb_ = instance_->addonManager().addon("xcb", true);
+    if (!xcb_) {
+      SSTT_LOG() << "no xcb module; mouse selections cannot be rewritten";
+      return;
+    }
+    const auto main = xcb_->call<fcitx::IXCBModule::mainDisplay>();
+    xcbCreated_ = xcb_->call<fcitx::IXCBModule::addConnectionCreatedCallback>(
+        [this, main](const std::string &name, xcb_connection_t *, int,
+                     fcitx::FocusGroup *) {
+          if (primaryWatch_ || name != main) {
+            return;
+          }
+          xcbDisplay_ = name;
+          primaryWatch_ = xcb_->call<fcitx::IXCBModule::addSelection>(
+              name, "PRIMARY", [this](xcb_atom_t) { readPrimary(); });
+          SSTT_DEBUG() << "watching PRIMARY on " << name;
+        });
+  }
+
+  void readPrimary() {
+    const auto generation = ++primaryGeneration_;
+    primary_.reset();
+    primaryMissing_ = "PRIMARY is still being read";
+    primaryRead_ = xcb_->call<fcitx::IXCBModule::convertSelection>(
+        xcbDisplay_, "PRIMARY", "",
+        [this, generation](xcb_atom_t, const char *data, size_t length) {
+          if (generation != primaryGeneration_) {
+            return;
+          }
+          primary_ = data ? std::string(data, length) : std::string();
+          primaryMissing_ = "PRIMARY is empty";
+        });
+  }
+
+  // PRIMARY is one for the whole desktop and may still hold text that this
+  // field no longer selects, so only a change after focus and after our own
+  // commit counts.
+  void forgetPrimary(const char *why) {
+    ++primaryGeneration_;
+    primary_.reset();
+    primaryRead_.reset();
+    primaryMissing_ = why;
   }
 
   void onCaret(fcitx::InputContext *ic) {
@@ -634,8 +688,18 @@ private:
     const auto &surrounding = ic->surroundingText();
     const char *missing = nullptr;
     if (surroundingUpdated_.get() != ic) {
-      missing = distrusted_;
-    } else if (!surrounding.isValid()) {
+      if (reportedSinceFocus_.get() == ic && primary_ && !primary_->empty()) {
+        SSTT_DEBUG() << "selection taken from PRIMARY (" << distrusted_ << ")";
+        return Selection{*primary_, false};
+      }
+      SSTT_DEBUG() << "no selection: " << distrusted_ << "; "
+                   << (reportedSinceFocus_.get() == ic
+                           ? primaryMissing_
+                           : "the field has never reported itself, so PRIMARY "
+                             "is not used");
+      return std::nullopt;
+    }
+    if (!surrounding.isValid()) {
       missing = "the surrounding text is not valid";
     } else if (surrounding.cursor() == surrounding.anchor()) {
       missing = "the cursor equals the anchor";
@@ -939,6 +1003,17 @@ private:
   fcitx::Rect caret_;
   bool caretReported_ = false;
   bool resetByPointer_ = false;
+  fcitx::TrackableObjectReference<fcitx::InputContext> reportedSinceFocus_;
+  fcitx::AddonInstance *xcb_ = nullptr;
+  std::string xcbDisplay_;
+  std::unique_ptr<fcitx::HandlerTableEntry<fcitx::XCBConnectionCreated>>
+      xcbCreated_;
+  std::unique_ptr<fcitx::HandlerTableEntry<fcitx::XCBSelectionNotifyCallback>>
+      primaryWatch_;
+  std::unique_ptr<fcitx::HandlerTableEntryBase> primaryRead_;
+  uint64_t primaryGeneration_ = 0;
+  std::optional<std::string> primary_;
+  const char *primaryMissing_ = "PRIMARY has not changed since focus";
   std::unique_ptr<fcitx::dbus::Slot> candidatesMatch_, loadingMatch_,
       failedMatch_, noticeMatch_, transcribingMatch_, instructionMatch_,
       startSlot_, stopSlot_;

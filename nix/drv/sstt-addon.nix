@@ -4,6 +4,7 @@
   cmake,
   kdePackages,
   fcitx5,
+  libxcb,
 }:
 stdenv.mkDerivation {
   pname = "fcitx5-sstt";
@@ -16,5 +17,8 @@ stdenv.mkDerivation {
     cmake
     kdePackages.extra-cmake-modules
   ];
-  buildInputs = [ fcitx5 ];
+  buildInputs = [
+    fcitx5
+    libxcb
+  ];
 }

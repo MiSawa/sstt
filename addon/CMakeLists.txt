@@ -5,6 +5,7 @@ find_package(ECM REQUIRED NO_MODULE)
 list(APPEND CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5ModuleDBus REQUIRED)
+find_package(Fcitx5ModuleXCB REQUIRED)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -12,7 +13,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(sstt MODULE sstt.cpp)
 set_target_properties(sstt PROPERTIES PREFIX "" OUTPUT_NAME sstt)
-target_link_libraries(sstt PRIVATE Fcitx5::Core Fcitx5::Module::DBus)
+target_link_libraries(sstt PRIVATE Fcitx5::Core Fcitx5::Module::DBus Fcitx5::Module::XCB)
 
 configure_file(sstt.conf.in sstt.conf @ONLY)
 
