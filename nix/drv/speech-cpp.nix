@@ -36,7 +36,6 @@ effectiveStdenv.mkDerivation {
     cmake
   ]
   ++ lib.optionals cuda [
-    (lib.cmakeBool "GGML_CUDA" true)
     cudaPackages.cuda_nvcc
     autoAddDriverRunpath
   ]
