@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/rect.h>
 #include <fcitx-utils/trackableobject.h>
+#include <fcitx-utils/unixfd.h>
 #include <fcitx-utils/utf8.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addoninstance.h>
@@ -27,16 +29,22 @@
 #include <fcitx/instance.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
+#include <fcntl.h>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <poll.h>
 #include <string>
+#include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <dbus_public.h>
+#include <wayland-client.h>
+#include <wayland-ext-data-control-v1-client-protocol.h>
 #include <xcb/xcb.h>
 #include <xcb_public.h>
 
@@ -140,6 +148,16 @@ struct PrimaryRead {
   const char *refusal = nullptr;
 };
 
+PrimaryRead primaryText(std::string text) {
+  if (text.empty()) {
+    return {{}, "PRIMARY is empty"};
+  }
+  if (!fcitx::utf8::validate(text)) {
+    return {{}, "PRIMARY is not UTF-8"};
+  }
+  return {std::move(text), nullptr};
+}
+
 // Reads PRIMARY at once on a connection of its own. fcitx5's xcb module reads
 // a selection only in the background and at most 1024 bytes of it, and its
 // event loop must not see these replies. A connection per read keeps a reply
@@ -189,13 +207,7 @@ public:
     if (!text) {
       return {{}, refusal_};
     }
-    if (text->empty()) {
-      return {{}, "PRIMARY is empty"};
-    }
-    if (!fcitx::utf8::validate(*text)) {
-      return {{}, "PRIMARY is not UTF-8"};
-    }
-    return {std::move(*text), nullptr};
+    return primaryText(std::move(*text));
   }
 
 private:
@@ -287,6 +299,232 @@ private:
   xcb_window_t window_ = XCB_NONE;
   Atoms atoms_{};
   const char *refusal_ = nullptr;
+};
+
+// PRIMARY through ext-data-control-v1, on a Wayland connection of its own.
+// wlroots compositors (labwc) hand a native Wayland app's PRIMARY to XWayland
+// but refuse to convert it while a Wayland window has focus.
+class WaylandPrimary {
+public:
+  // Nothing when there is no Wayland display or it offers no data control.
+  static std::unique_ptr<WaylandPrimary>
+  connect(fcitx::EventLoop &loop, std::function<void()> changed) {
+    auto *display = wl_display_connect(nullptr);
+    if (!display) {
+      return nullptr;
+    }
+    std::unique_ptr<WaylandPrimary> self(
+        new WaylandPrimary(display, std::move(changed)));
+    auto *registry = wl_display_get_registry(display);
+    wl_registry_add_listener(registry, &kRegistry, self.get());
+    wl_display_roundtrip(display);
+    wl_registry_destroy(registry);
+    if (!self->manager_ || !self->seat_) {
+      return nullptr;
+    }
+    self->device_ = ext_data_control_manager_v1_get_data_device(self->manager_,
+                                                                self->seat_);
+    ext_data_control_device_v1_add_listener(self->device_, &kDevice,
+                                            self.get());
+    wl_display_flush(display);
+    auto *raw = self.get();
+    self->io_ = loop.addIOEvent(
+        wl_display_get_fd(display),
+        {fcitx::IOEventFlag::In, fcitx::IOEventFlag::Err,
+         fcitx::IOEventFlag::Hup},
+        [raw](fcitx::EventSourceIO *source, int, fcitx::IOEventFlags) {
+          if (wl_display_dispatch(raw->display_) < 0) {
+            SSTT_LOG() << "the Wayland connection for PRIMARY broke";
+            source->setEnabled(false);
+          }
+          return true;
+        });
+    return self;
+  }
+
+  ~WaylandPrimary() {
+    io_.reset();
+    primary_.reset();
+    incoming_.reset();
+    if (device_) {
+      ext_data_control_device_v1_destroy(device_);
+    }
+    if (manager_) {
+      ext_data_control_manager_v1_destroy(manager_);
+    }
+    if (seat_) {
+      wl_seat_destroy(seat_);
+    }
+    wl_display_disconnect(display_);
+  }
+  WaylandPrimary(const WaylandPrimary &) = delete;
+  WaylandPrimary &operator=(const WaylandPrimary &) = delete;
+
+  PrimaryRead read() {
+    if (!primary_) {
+      return {{}, "nothing holds PRIMARY"};
+    }
+    const auto offers = [this](std::string_view mime) {
+      return std::ranges::find(primary_->mimes, mime) != primary_->mimes.end();
+    };
+    const char *mime = nullptr;
+    for (const char *text :
+         {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"}) {
+      if (!mime && offers(text)) {
+        mime = text;
+      }
+    }
+    if (!mime) {
+      return {{}, "PRIMARY offers no text"};
+    }
+    const auto deadline = fcitx::now(CLOCK_MONOTONIC) + kPrimaryReadUsec;
+    // Password managers mark a secret this way; fcitx5's clipboard does the
+    // same check.
+    if (offers(kPasswordHint)) {
+      const auto hint = receive(kPasswordHint, deadline);
+      if (!hint) {
+        return {{}, refusal_};
+      }
+      if (*hint == "secret") {
+        return {{}, "PRIMARY holds a password"};
+      }
+    }
+    auto text = receive(mime, deadline);
+    if (!text) {
+      return {{}, refusal_};
+    }
+    return primaryText(std::move(*text));
+  }
+
+private:
+  static constexpr const char *kPasswordHint = "x-kde-passwordManagerHint";
+
+  struct Offer {
+    ext_data_control_offer_v1 *proxy;
+    std::vector<std::string> mimes;
+    ~Offer() { ext_data_control_offer_v1_destroy(proxy); }
+  };
+
+  WaylandPrimary(wl_display *display, std::function<void()> changed)
+      : display_(display), changed_(std::move(changed)) {}
+
+  // The offer's data in mime, or nothing with refusal_ set.
+  std::optional<std::string> receive(const char *mime, uint64_t deadline) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+      refusal_ = "no pipe could be made to read PRIMARY";
+      return std::nullopt;
+    }
+    fcitx::UnixFD in = fcitx::UnixFD::own(fds[0]);
+    ext_data_control_offer_v1_receive(primary_->proxy, mime, fds[1]);
+    close(fds[1]);
+    wl_display_flush(display_);
+    std::string value;
+    char buffer[65536];
+    for (;;) {
+      const auto now = fcitx::now(CLOCK_MONOTONIC);
+      if (now >= deadline) {
+        refusal_ = "PRIMARY did not answer within 100 ms";
+        return std::nullopt;
+      }
+      pollfd fd{in.fd(), POLLIN, 0};
+      if (poll(&fd, 1, static_cast<int>((deadline - now + 999) / 1000)) <= 0) {
+        continue;
+      }
+      const auto n = ::read(in.fd(), buffer, sizeof(buffer));
+      if (n == 0) {
+        return value;
+      }
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        refusal_ = "PRIMARY could not be read";
+        return std::nullopt;
+      }
+      value.append(buffer, n);
+      if (value.size() > kPrimaryMaxWords * 4) {
+        refusal_ = "PRIMARY is over 16 MiB";
+        return std::nullopt;
+      }
+    }
+  }
+
+  static const wl_registry_listener kRegistry;
+  static const ext_data_control_offer_v1_listener kOffer;
+  static const ext_data_control_device_v1_listener kDevice;
+
+  wl_display *display_;
+  std::function<void()> changed_;
+  ext_data_control_manager_v1 *manager_ = nullptr;
+  wl_seat *seat_ = nullptr;
+  ext_data_control_device_v1 *device_ = nullptr;
+  std::unique_ptr<Offer> incoming_, primary_;
+  std::unique_ptr<fcitx::EventSourceIO> io_;
+  const char *refusal_ = nullptr;
+};
+
+const wl_registry_listener WaylandPrimary::kRegistry{
+    .global =
+        [](void *data, wl_registry *registry, uint32_t name,
+           const char *interface, uint32_t) {
+          auto *self = static_cast<WaylandPrimary *>(data);
+          if (!self->manager_ &&
+              strcmp(interface, ext_data_control_manager_v1_interface.name) ==
+                  0) {
+            self->manager_ =
+                static_cast<ext_data_control_manager_v1 *>(wl_registry_bind(
+                    registry, name, &ext_data_control_manager_v1_interface, 1));
+          } else if (!self->seat_ &&
+                     strcmp(interface, wl_seat_interface.name) == 0) {
+            self->seat_ = static_cast<wl_seat *>(
+                wl_registry_bind(registry, name, &wl_seat_interface, 1));
+          }
+        },
+    .global_remove = [](void *, wl_registry *, uint32_t) {},
+};
+
+const ext_data_control_offer_v1_listener WaylandPrimary::kOffer{
+    .offer =
+        [](void *data, ext_data_control_offer_v1 *, const char *mime) {
+          static_cast<Offer *>(data)->mimes.emplace_back(mime);
+        },
+};
+
+// Each offer comes as data_offer and its mime types, then selection (the
+// clipboard, not used) or primary_selection names it.
+const ext_data_control_device_v1_listener WaylandPrimary::kDevice{
+    .data_offer =
+        [](void *data, ext_data_control_device_v1 *,
+           ext_data_control_offer_v1 *proxy) {
+          auto *self = static_cast<WaylandPrimary *>(data);
+          self->incoming_.reset(new Offer{proxy, {}});
+          ext_data_control_offer_v1_add_listener(proxy, &kOffer,
+                                                 self->incoming_.get());
+        },
+    .selection =
+        [](void *data, ext_data_control_device_v1 *,
+           ext_data_control_offer_v1 *) {
+          static_cast<WaylandPrimary *>(data)->incoming_.reset();
+        },
+    .finished =
+        [](void *data, ext_data_control_device_v1 *) {
+          auto *self = static_cast<WaylandPrimary *>(data);
+          SSTT_LOG() << "the compositor ended data control; PRIMARY is lost";
+          self->primary_.reset();
+          ext_data_control_device_v1_destroy(self->device_);
+          self->device_ = nullptr;
+        },
+    .primary_selection =
+        [](void *data, ext_data_control_device_v1 *,
+           ext_data_control_offer_v1 *proxy) {
+          auto *self = static_cast<WaylandPrimary *>(data);
+          self->primary_ = proxy ? std::move(self->incoming_) : nullptr;
+          SSTT_DEBUG() << "PRIMARY changed, offering "
+                       << (self->primary_ ? self->primary_->mimes
+                                          : std::vector<std::string>{});
+          self->changed_();
+        },
 };
 
 bool windowOnly(const Kind &kind) {
@@ -779,8 +1017,16 @@ private:
   // text, and GTK3 reports no selection bounds, but GNOME hands the selection
   // to the XWayland PRIMARY. fcitx5's xcb module tells when it changes; it is
   // read when it is needed, as gedit stops offering the text after a click
-  // without telling.
+  // without telling. Where the compositor offers data control, PRIMARY comes
+  // from it instead.
   void watchPrimary() {
+    wlPrimary_ = WaylandPrimary::connect(instance_->eventLoop(), [this] {
+      primaryChangedAt_ = fcitx::now(CLOCK_MONOTONIC);
+    });
+    if (wlPrimary_) {
+      SSTT_DEBUG() << "watching PRIMARY through ext-data-control-v1";
+      return;
+    }
     xcb_ = instance_->addonManager().addon("xcb", true);
     if (!xcb_) {
       SSTT_LOG() << "no xcb module; mouse selections cannot be rewritten";
@@ -899,7 +1145,8 @@ private:
     } else if (primaryChangedAt_ <= primaryIgnoredSince_) {
       unused = primaryUnchanged_;
     } else if (!unused) {
-      auto read = PrimaryReader(xcbDisplay_).read();
+      auto read =
+          wlPrimary_ ? wlPrimary_->read() : PrimaryReader(xcbDisplay_).read();
       if (!read.refusal) {
         SSTT_DEBUG() << "selection taken from PRIMARY (" << why << ")";
         return Selection{std::move(read.text), false};
@@ -1197,6 +1444,7 @@ private:
   bool resetByPointer_ = false;
   fcitx::TrackableObjectReference<fcitx::InputContext> reportedSinceFocus_;
   fcitx::TrackableObjectReference<fcitx::InputContext> boundsReported_;
+  std::unique_ptr<WaylandPrimary> wlPrimary_;
   fcitx::AddonInstance *xcb_ = nullptr;
   std::string xcbDisplay_;
   std::unique_ptr<fcitx::HandlerTableEntry<fcitx::XCBConnectionCreated>>

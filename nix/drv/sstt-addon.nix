@@ -2,9 +2,13 @@
   lib,
   stdenv,
   cmake,
+  pkg-config,
   kdePackages,
   fcitx5,
   libxcb,
+  wayland,
+  wayland-protocols,
+  wayland-scanner,
 }:
 stdenv.mkDerivation {
   pname = "fcitx5-sstt";
@@ -15,10 +19,14 @@ stdenv.mkDerivation {
   };
   nativeBuildInputs = [
     cmake
+    pkg-config
     kdePackages.extra-cmake-modules
+    wayland-scanner
   ];
   buildInputs = [
     fcitx5
     libxcb
+    wayland
+    wayland-protocols
   ];
 }

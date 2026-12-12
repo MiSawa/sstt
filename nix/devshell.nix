@@ -52,9 +52,13 @@
             }
             {
               name = "PKG_CONFIG_PATH";
-              value = lib.makeSearchPath "lib/pkgconfig" [
-                (lib.getDev pkgs.alsa-lib)
-                (lib.getDev pkgs.libxcb)
+              value = lib.concatStringsSep ":" [
+                (lib.makeSearchPath "lib/pkgconfig" [
+                  (lib.getDev pkgs.alsa-lib)
+                  (lib.getDev pkgs.libxcb)
+                  (lib.getDev pkgs.wayland)
+                ])
+                (lib.makeSearchPath "share/pkgconfig" [ pkgs.wayland-protocols ])
               ];
             }
             {
@@ -209,6 +213,7 @@
               gnumake
               pkg-config
               clang-tools
+              wayland-scanner
               alsa-lib
               whisper-cpp
               curl
