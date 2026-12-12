@@ -2,6 +2,32 @@
 {
   perSystem =
     { pkgs, self', ... }:
+    let
+      homeManagerActivation =
+        sstt:
+        (inputs.home-manager.lib.homeManagerConfiguration {
+          inherit pkgs;
+          modules = [
+            self.homeManagerModules.default
+            {
+              home = {
+                username = "alice";
+                homeDirectory = "/home/alice";
+                stateVersion = "26.05";
+              };
+              i18n.inputMethod = {
+                enable = true;
+                type = "fcitx5";
+              };
+              services.sstt = {
+                enable = true;
+                stt.haas-ja.options.language = "ja";
+              }
+              // sstt;
+            }
+          ];
+        }).activationPackage;
+    in
     {
       checks = {
         sstt-daemon-tests = self'.packages.sstt-daemon.overrideAttrs { doCheck = true; };
@@ -18,28 +44,9 @@
           installPhase = "touch $out";
         });
 
-        home-manager-activation =
-          (inputs.home-manager.lib.homeManagerConfiguration {
-            inherit pkgs;
-            modules = [
-              self.homeManagerModules.default
-              {
-                home = {
-                  username = "alice";
-                  homeDirectory = "/home/alice";
-                  stateVersion = "26.05";
-                };
-                i18n.inputMethod = {
-                  enable = true;
-                  type = "fcitx5";
-                };
-                services.sstt = {
-                  enable = true;
-                  stt.haas-ja.options.language = "ja";
-                };
-              }
-            ];
-          }).activationPackage;
+        home-manager-activation = homeManagerActivation { };
+
+        home-manager-activation-vulkan = homeManagerActivation { backend = "vulkan"; };
       };
     };
 }

@@ -26,6 +26,18 @@
       options.services.sstt = {
         enable = lib.mkEnableOption "sstt voice input for fcitx5";
 
+        backend = lib.mkOption {
+          type = lib.types.enum [
+            "cpu"
+            "vulkan"
+            "cuda"
+            "rocm"
+          ];
+          default = "cpu";
+          example = "vulkan";
+          description = "The device `packages.speech` runs the model on. `cpu` needs no driver. `vulkan` runs on NVIDIA, Radeon and Intel GPUs through the system's Vulkan driver, and is the GPU backend speech.cpp checks and releases. `cuda` runs on NVIDIA GPUs only, is not checked by speech.cpp, and needs `nixpkgs.config.allowUnfree`. `rocm` runs on Radeon GPUs through HIP and is not checked by speech.cpp. A GPU backend needs the GPU driver installed on the system, on NixOS `hardware.graphics.enable` and the NVIDIA or AMD driver. The worker uses speech.cpp's default device.";
+        };
+
         packages = {
           addon = lib.mkOption {
             type = lib.types.package;
@@ -41,8 +53,9 @@
             type = lib.types.package;
             default = pkgs.callPackage ./drv/speech-cpp.nix {
               source = sources.speech-cpp;
+              inherit (cfg) backend;
             };
-            description = "speech.cpp, whose `speech worker` transcribes.";
+            description = "speech.cpp, whose `speech worker` transcribes, built for `backend`.";
           };
         };
 
