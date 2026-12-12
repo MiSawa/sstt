@@ -215,8 +215,11 @@ try:
         retry(lambda _: count("1 candidate(s)") > shown, 300)
         retry(lambda _: count("candidate added (total 2)") > added, 60)
         assert transcriptions_asked() == asked, "the other transcription ran before Space"
+        from_mock = count("from mock")
         machine.send_key("spc")
         retry(lambda _: count("candidate added (total 3)") > mock_added, 60)
+        retry(lambda _: count("from mock") > from_mock, 30)
+        assert count("from qwen") > 0, "the candidate from qwen was not labelled"
         assert transcriptions_asked() == asked + 1, "Space did not ask for exactly one more transcription"
         machine.send_key("spc")
         time.sleep(0.5)

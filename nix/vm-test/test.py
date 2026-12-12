@@ -562,8 +562,11 @@ try:
         wait_log("1 candidate(s)", c, "raw candidate shown", 900)
         wait_log("candidate added (total 2)", added, "refined candidate appended", 60)
         assert transcriptions_asked() == asked, "the other transcription ran before Space"
+        from_mock = count("from mock")
         machine.send_key("spc")
         wait_log("candidate added (total 3)", mock_added, "the other transcription appended", 60)
+        wait_log("from mock", from_mock, "the candidate from mock labelled", 30)
+        assert count("from qwen") > 0, "the candidate from qwen was not labelled"
         assert transcriptions_asked() == asked + 1, "Space did not ask for exactly one more transcription"
         machine.send_key("spc")
         time.sleep(0.5)
@@ -667,8 +670,8 @@ try:
         set_llm("error")
         forge = (
             "for id in $(seq 1 300); do"
-            " dbus-send --session --type=signal /dev/sstt/Daemon1"
-            " dev.sstt.Daemon1.Candidates uint64:$id array:string:FORGED; done"
+            " gdbus emit --session --object-path /dev/sstt/Daemon1"
+            " --signal dev.sstt.Daemon1.Candidates \"uint64 $id\" \"[('FORGED', 'x')]\"; done"
         )
         machine.succeed("cat > /tmp/forge.sh <<'EOF'\n" + forge + "\nEOF")
         machine.succeed("pkill -STOP -f 'speech worker'")
