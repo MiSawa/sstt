@@ -771,28 +771,53 @@ try:
         save()
         assert saved_text().strip() == "abc", saved_text()
 
-    for how, select in [
-        ("a drag", lambda: drag_over("Quartz")),
-        ("a double-click", lambda: click_on("Quartz", 2)),
-        ("Ctrl+A", lambda: machine.send_key("ctrl-a")),
+    for how, select, chosen, result in [
+        ("a drag", lambda: drag_over("Quartz"), "Quartz", "alpha ZQREWRITE zebra beta"),
+        ("a double-click", lambda: click_on("Quartz", 2), "Quartz", "alpha ZQREWRITE zebra beta"),
+        ("Ctrl+A", lambda: machine.send_key("ctrl-a"), "alpha Quartz zebra beta", "ZQREWRITE"),
     ]:
-        with subtest(f"a selection made by {how} after a reported one is not rewritten as the older one"):
+        with subtest(f"a selection made by {how} after a reported one is read from PRIMARY and rewritten"):
             clear_document()
+            set_llm("ok")
             machine.send_chars("alpha Quartz zebra beta")
             select_back(4)
             select()
             machine.sleep(1)
-            machine.screenshot("unreported-selection")
-            shown = count("aux: 書き換えるには")
-            started = count("-> Recording")
-            missing = count("no selection:")
-            hold_f8(1500, "f9")
-            wait_log("aux: 書き換えるには", shown, f"rewrite refused over {how}", 30)
-            machine.sleep(2)
-            assert count("-> Recording") == started
-            assert count("no selection:") > missing
+            machine.screenshot("primary-selection")
+            requests = len(mock_requests().splitlines())
+            taken = count("selection taken from PRIMARY")
+            c = count("1 candidate(s), window")
+            dictate(jfk, 1500, "f9")
+            wait_log("1 candidate(s), window", c, f"rewrite over {how}", 900)
+            assert count("selection taken from PRIMARY") > taken
+            machine.send_key("ret")
+            machine.sleep(1)
             save()
-            assert saved_text().strip() == "alpha Quartz zebra beta", saved_text()
+            assert saved_text().strip() == result, saved_text()
+            sent = rewrites_sent(requests)
+            assert len(sent) == 1 and f"<selection>{chosen}</selection>" in sent[0]["messages"][-1]["content"], sent
+
+    with subtest("a click while a rewrite over a drag waits for the LLM refuses the commit"):
+        clear_document()
+        machine.send_chars("alpha Quartz zebra beta")
+        machine.sleep(1)
+        machine.send_key("end")
+        set_llm("delay")
+        drag_over("Quartz")
+        machine.sleep(1)
+        heard = count("instruction heard")
+        c = count("1 candidate(s), window")
+        refused = count("the selection changed; nothing committed")
+        dictate(jfk, 1500, "f9")
+        wait_log("instruction heard", heard, "rewrite instruction heard", 900)
+        click_on("beta")
+        wait_log("1 candidate(s), window", c, "rewrite candidate after the click", 60)
+        machine.send_key("ret")
+        wait_log("the selection changed; nothing committed", refused, "commit refused", 30)
+        machine.sleep(1)
+        save()
+        assert saved_text().strip() == "alpha Quartz zebra beta", saved_text()
+        set_llm("ok")
 
     with subtest("a drag adjusted with Shift+arrow is reported and rewritten"):
         clear_document()
@@ -1038,6 +1063,26 @@ try:
         machine.send_key("esc")
         machine.sleep(5)
         clear_document()
+
+    with subtest("a drag in the editor is not taken as a selection in another app"):
+        clear_document()
+        machine.send_chars("alpha Quartz zebra beta")
+        machine.sleep(1)
+        drag_over("Quartz")
+        machine.sleep(1)
+        machine.succeed(as_alice("WAYLAND_DISPLAY=wayland-0 setsid foot >/dev/null 2>&1 &"))
+        retry(lambda _: "alice@machine" in titles(), 60)
+        activate("alice@machine")
+        shown = count("aux: 書き換えるには")
+        started = count("-> Recording")
+        hold_f8(1500, "f9")
+        wait_log("aux: 書き換えるには", shown, "rewrite refused in foot", 30)
+        machine.sleep(1)
+        assert count("-> Recording") == started
+        machine.succeed(as_alice("pkill -x foot"))
+        retry(lambda _: "alice@machine" not in titles(), 60)
+        retry(focus_editor, 120)
+        machine.sleep(2)
 
     with subtest("a selection in another app is not taken as this app's selection"):
         clear_document()

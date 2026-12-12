@@ -73,6 +73,8 @@
               type = "fcitx5";
               fcitx5.addons = [ self'.packages.sstt-addon ];
               fcitx5.waylandFrontend = true;
+              # The clipboard addon is off in the dotfiles; PRIMARY is read through the xcb module.
+              fcitx5.settings.globalOptions."Behavior/DisabledAddons"."0" = "clipboard";
               fcitx5.settings.inputMethod = {
                 GroupOrder."0" = "Default";
                 "Groups/0" = {
