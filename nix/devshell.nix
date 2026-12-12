@@ -153,7 +153,13 @@
                 driver=$(nix build --no-link --print-out-paths "$PRJ_ROOT#packages.${pkgs.stdenv.hostPlatform.system}.vm-text-editor.driver")
                 rm -rf "$PRJ_DATA_DIR/state/vm-out"
                 mkdir -p "$PRJ_DATA_DIR/state/vm-out"
-                "$driver/bin/nixos-test-driver" --output_directory "$PRJ_DATA_DIR/state/vm-out" "$@"
+                # vde_switch exits when its stdin reaches EOF, and the driver then hangs at "start all VLans".
+                # Under pueue or an agent, stdin is /dev/null, so hand it a pipe that stays open.
+                if [ -t 0 ]; then
+                  "$driver/bin/nixos-test-driver" --output_directory "$PRJ_DATA_DIR/state/vm-out" "$@"
+                else
+                  "$driver/bin/nixos-test-driver" --output_directory "$PRJ_DATA_DIR/state/vm-out" "$@" < <(sleep infinity)
+                fi
               '';
             }
             {
