@@ -8,6 +8,7 @@ from typing import Any
 UID = machine.succeed("id -u alice").strip()
 BUS = f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{UID}/bus XDG_RUNTIME_DIR=/run/user/{UID}"
 OUT = "/home/alice/out.txt"
+EDITOR_LOG = "/tmp/editor.log"
 
 
 def as_alice(cmd):
@@ -43,15 +44,55 @@ def wait_log(pattern, before, what, timeout=60):
     machine.log(f"saw: {what}")
 
 
-def save(path=OUT):
-    # Text Editor writes by renaming, so a new mtime means the whole file is there.
-    # An unmodified buffer is not written at all; then this waits the full 2 seconds.
-    before = machine.succeed(f"stat -c %y {path}")
-    machine.send_key("ctrl-s")
-    for _ in range(20):
-        time.sleep(0.1)
-        if machine.succeed(f"stat -c %y {path}") != before:
-            return
+def mtime(path=OUT):
+    return machine.succeed(f"stat -c %y {path}")
+
+
+def unsaved():
+    # Text Editor inhibits logout while a buffer holds changes it has not written, so the session
+    # manager says whether the buffer is clean. The title bar shows the same with a dot before the name.
+    out = machine.succeed(
+        as_alice(
+            "gdbus call --session -d org.gnome.SessionManager -o /org/gnome/SessionManager"
+            " -m org.gnome.SessionManager.IsInhibited 1"
+        )
+    ).strip()
+    assert out in ("(true,)", "(false,)"), out
+    return out == "(true,)"
+
+
+def save(path=OUT, clean=True, timeout=60):
+    """Ctrl+S, then wait until the file is written and the editor holds nothing unsaved.
+
+    Text Editor writes by renaming, so a new mtime means the whole file is there. It writes an unmodified
+    buffer too. While it is busy with a draft (3 s after a change) or with the end of a save, its save
+    action is off and Ctrl+S does nothing, which the VM showed as a buffer with a dot in the title and a
+    file that stayed old. A key typed just before Ctrl+S can also reach the editor after it. So wait for
+    the write and for a clean buffer, and press Ctrl+S again while the editor still holds changes.
+    clean=False is for other editors, which the session manager's answer does not describe."""
+    start = time.monotonic()
+    attempt = 0
+    while True:
+        attempt += 1
+        before = mtime(path)
+        machine.send_key("ctrl-s")
+        patience = time.monotonic() + 5
+        while mtime(path) == before and time.monotonic() < patience:
+            time.sleep(0.1)
+        if mtime(path) != before:
+            if not clean:
+                return
+            for _ in range(20):
+                if not unsaved():
+                    if attempt > 1:
+                        machine.log(f"save: clean after {attempt} Ctrl+S in {time.monotonic() - start:.1f} s")
+                    return
+                time.sleep(0.1)
+            machine.log(f"save: Ctrl+S {attempt} wrote the file but the editor still holds changes")
+        else:
+            machine.log(f"save: Ctrl+S {attempt} wrote nothing in 5 s (unsaved: {unsaved() if clean else '?'})")
+        if time.monotonic() - start > timeout:
+            raise AssertionError(f"{path} was not saved by {attempt} Ctrl+S in {timeout} s")
 
 
 def shell_eval(js):
@@ -146,11 +187,29 @@ def dictations_sent(since):
     return [b for b in sent if "<instruction>" not in b["messages"][-1]["content"]]
 
 
+# The addon reads PRIMARY with a 100 ms limit and refuses the rewrite when the owner is slower, which a
+# busy VM does to Firefox and Text Editor now and then. That refusal is logged with this reason.
+PRIMARY_SLOW = "PRIMARY did not answer within 100 ms"
+
+
+def hold_until(hold_ms, key, went_on):
+    """Hold key until went_on() says the request went on. Hold it again only when the addon refused
+    because PRIMARY was too slow, which says nothing about the request."""
+    for attempt in range(1, 6):
+        slow = count(PRIMARY_SLOW)
+        hold_f8(hold_ms, key)
+        retry(lambda _: went_on() or count(PRIMARY_SLOW) > slow, 120)
+        if went_on():
+            return
+        machine.log(f"{PRIMARY_SLOW} (attempt {attempt}); holding {key} again")
+    raise AssertionError(f"{PRIMARY_SLOW}, 5 times")
+
+
 def dictate(wav, hold_ms=800, key="f8"):
     machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
     n = count("aux: 録音中…")
-    hold_f8(hold_ms, key)
-    wait_log("aux: 録音中…", n, "recording")
+    hold_until(hold_ms, key, lambda: count("aux: 録音中…") > n)
+    machine.log("saw: recording")
     return n
 
 
@@ -281,7 +340,7 @@ try:
     machine.log("cpu flags: " + machine.succeed("grep -o -w -E 'avx2|fma|f16c|bmi2' /proc/cpuinfo | sort | uniq -c"))
 
     machine.succeed(f"su - alice -c 'touch {OUT}'")
-    machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 setsid gnome-text-editor {OUT} >/dev/null 2>&1 &"))
+    machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 G_MESSAGES_DEBUG=all setsid gnome-text-editor {OUT} >{EDITOR_LOG} 2>&1 &"))
     retry(
         lambda _: "out.txt"
         in shell_eval("global.get_window_actors().map(a => a.meta_window.title).join()"),
@@ -1397,9 +1456,14 @@ try:
         time.sleep(0.5)
         requests = len(mock_requests().splitlines())
         shown = count("1 candidate(s), window")
-        refused = count("aux: 書き換えるには")
-        hold_f8(800, "f9")
-        retry(lambda _: count("1 candidate(s), window") > shown or count("aux: 書き換えるには") > refused, 120)
+        # Each refusal for a slow PRIMARY shows the aux message too, so those are taken out of the count.
+        refused = count("aux: 書き換えるには") - count(PRIMARY_SLOW)
+        hold_until(
+            800,
+            "f9",
+            lambda: count("1 candidate(s), window") > shown
+            or count("aux: 書き換えるには") - count(PRIMARY_SLOW) > refused,
+        )
         sent = rewrites_sent(requests)
         if not sent:
             return None
@@ -1438,13 +1502,13 @@ try:
             got = rewrite_over(select)
             assert got == chosen, got
             confirm()
-            save(GEDIT)
+            save(GEDIT, clean=False)
             assert saved_text(GEDIT).strip() == result, saved_text(GEDIT)
 
     with subtest("in gedit a click after a drag refuses the rewrite"):
         # gedit keeps PRIMARY but stops offering the dragged text, and no change is announced.
         refused(rewrite_over(drag_then_click), "after the click")
-        save(GEDIT)
+        save(GEDIT, clean=False)
         assert saved_text(GEDIT).strip() == TEXT, saved_text(GEDIT)
     machine.succeed(as_alice("pkill -f gedit"))
     retry(lambda _: "gedit.txt" not in titles(), 60)
@@ -1489,4 +1553,5 @@ try:
 except Exception:
     machine.screenshot("failure")
     machine.log("daemon and fcitx5 journal:\n" + machine.execute(f"journalctl _UID={UID} --no-pager -o cat")[1])
+    machine.log("Text Editor's output:\n" + machine.execute(f"tail -n 300 {EDITOR_LOG}")[1])
     raise
