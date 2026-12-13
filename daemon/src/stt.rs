@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use crate::{
     audio::encode_wav,
-    config::{Http, Load, Stt},
+    config::{Http, Load, Stt, seconds},
     glossary::Glossary,
     worker::{Handle, Hints, Job, Policy, Stop, Transcript},
 };
@@ -56,10 +56,6 @@ pub fn endpoint(base_url: &str) -> String {
 }
 
 const RETRY_DELAY: Duration = Duration::from_millis(500);
-
-fn seconds(value: f64) -> Duration {
-    Duration::try_from_secs_f64(value).unwrap_or(Duration::ZERO)
-}
 
 fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 502..=504)

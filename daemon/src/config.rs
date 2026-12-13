@@ -1,9 +1,10 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{
     Deserialize, Deserializer,
     de::{Error as _, MapAccess, SeqAccess, Visitor},
@@ -302,8 +303,66 @@ impl Config {
     }
 }
 
+pub fn seconds(value: f64) -> Duration {
+    Duration::from_secs_f64(value)
+}
+
+fn check_seconds(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        bail!("{key} は 0 より大きい有限の秒数にしてください: {value}");
+    }
+    Ok(())
+}
+
+fn check_llm_seconds(table: &str, values: [(&str, Option<f64>); 3]) -> Result<()> {
+    for (key, value) in values {
+        if let Some(value) = value {
+            check_seconds(&format!("[{table}] の {key}"), value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate(config: &Config) -> Result<()> {
+    for entry in &config.stt {
+        if let Stt::Http(http) = &entry.engine {
+            check_seconds(
+                &format!("[[stt]] {} の connect_seconds", entry.name),
+                http.connect_seconds,
+            )?;
+            check_seconds(
+                &format!("[[stt]] {} の total_seconds", entry.name),
+                http.total_seconds,
+            )?;
+        }
+    }
+    if let Some(group) = &config.llm.candidates {
+        check_llm_seconds(
+            "llm.candidates",
+            [
+                ("connect_seconds", Some(group.connect_seconds)),
+                ("first_token_seconds", Some(group.first_token_seconds)),
+                ("total_seconds", Some(group.total_seconds)),
+            ],
+        )?;
+    }
+    if let Some(own) = &config.llm.rewrite {
+        check_llm_seconds(
+            "llm.rewrite",
+            [
+                ("connect_seconds", own.connect_seconds),
+                ("first_token_seconds", own.first_token_seconds),
+                ("total_seconds", own.total_seconds),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str) -> Result<Config> {
-    Ok(toml::from_str(text)?)
+    let config: Config = toml::from_str(text)?;
+    validate(&config)?;
+    Ok(config)
 }
 
 pub fn default_path() -> PathBuf {
@@ -453,6 +512,44 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_that_is_not_finite_and_positive_is_refused_naming_its_key() {
+        let candidates = "[llm.candidates]\nbase_url = \"http://h/v1\"\nmodel = \"m\"\n";
+        for bad in ["0", "-1", "inf", "nan"] {
+            for (text, key) in [
+                (
+                    format!("[[stt]]\nname = \"a\"\ntype = \"http\"\nconnect_seconds = {bad}\n"),
+                    "connect_seconds",
+                ),
+                (
+                    format!("[[stt]]\nname = \"a\"\ntype = \"http\"\ntotal_seconds = {bad}\n"),
+                    "total_seconds",
+                ),
+                (
+                    format!("{candidates}connect_seconds = {bad}\n"),
+                    "connect_seconds",
+                ),
+                (
+                    format!("{candidates}first_token_seconds = {bad}\n"),
+                    "first_token_seconds",
+                ),
+                (
+                    format!("{candidates}total_seconds = {bad}\n"),
+                    "total_seconds",
+                ),
+                (
+                    format!("{candidates}\n[llm.rewrite]\ntotal_seconds = {bad}\n"),
+                    "total_seconds",
+                ),
+            ] {
+                let error = parse(&text).unwrap_err().to_string();
+                assert!(error.contains(key), "{bad} {key}: {error}");
+            }
+        }
+        assert!(parse(candidates).is_ok());
+        assert!(parse("[[stt]]\nname = \"a\"\ntype = \"http\"\n").is_ok());
+    }
+
+    #[test]
     fn a_candidates_group_without_a_model_is_an_error() {
         assert!(parse("[llm.candidates]\nbase_url = \"http://h/v1\"\n").is_err());
     }
@@ -579,7 +676,7 @@ mod tests {
         assert!(parse("[[stt]]\nname = \"\"\ntype = \"http\"\n").is_err());
         assert!(
             parse(
-                "[[stt]]\nname = \"a\"\ntype = \"http\"\n[[stt]]\nname = \"a\"\ntype = \"http\"\n"
+                "[[stt]]\nname = \"a\"\ntype = \"http\"\ntype = \"http\"\n[[stt]]\nname = \"a\"\ntype = \"http\"\n"
             )
             .is_err()
         );

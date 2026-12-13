@@ -1,11 +1,12 @@
-use std::time::Duration;
-
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::{config::LlmGroup, stt::join_lines};
+use crate::{
+    config::{LlmGroup, seconds},
+    stt::join_lines,
+};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "あなたは音声入力の文字起こしを整える校正者です。\
 <before> と <after> はカーソルの前後の文で、文脈としてだけ使います。\
@@ -21,10 +22,6 @@ const DEFAULT_REWRITE_PROMPT: &str = "あなたは選ばれた文章を、指示
 指示を満たした書き換え後の文章だけを出します。説明、前置き、引用符、コードブロックは書きません。";
 
 const CANDIDATE_DELIMITER: &str = "---";
-
-fn seconds(value: f64) -> Duration {
-    Duration::try_from_secs_f64(value).unwrap_or(Duration::ZERO)
-}
 
 #[derive(Default)]
 pub struct SseParser {
@@ -378,6 +375,8 @@ async fn read_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn all(parser: &mut SseParser, chunks: &[&[u8]]) -> Vec<String> {
