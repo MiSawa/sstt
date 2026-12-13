@@ -1,0 +1,71 @@
+# Records the latest dependency versions as a tag `deps-snapshot/<time>`, whose commit is the
+# result of `update-lockfiles` (flake.lock, nix/_sources and Cargo.lock) on top of master.
+# deps-pr.yml proposes them once they are old enough.
+name: deps-snapshot
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # nvfetcher fetches every source again, also those that did not change (measured: it has no
+      # state between runs, and prefetches the four models, several GB, each time), and they go
+      # to the Nix store.
+      - uses: ./.github/actions/free-disk-space
+        with:
+          step: start
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - uses: ./.github/actions/free-disk-space
+        with:
+          step: wait
+      # Not `nix develop`, which builds speech.cpp
+      - run: nix run .#update-lockfiles
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - if: always()
+        run: df -h /
+      - run: |
+          git add --all
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --allow-empty --message 'update-dependencies'
+          git bundle create snapshot.bundle HEAD^..HEAD
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapshot
+          path: snapshot.bundle
+
+  # Pushing is separated so that the job running the updaters only has a read-only token
+  push:
+    needs: update
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: snapshot
+      - run: |
+          git fetch snapshot.bundle HEAD
+          tag="deps-snapshot/$(date -u +%Y%m%dT%H%M%SZ)"
+          git tag "$tag" FETCH_HEAD
+          git push origin "refs/tags/$tag"
+          # Drop snapshots older than 10 days
+          git fetch origin 'refs/tags/deps-snapshot/*:refs/tags/deps-snapshot/*'
+          limit=$(date -u -d '10 days ago' +%Y%m%dT%H%M%SZ)
+          for tag in $(git tag --list 'deps-snapshot/*'); do
+            if [[ ${tag#deps-snapshot/} < $limit ]]; then
+              git push origin --delete "refs/tags/$tag"
+            fi
+          done

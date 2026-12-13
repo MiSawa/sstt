@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keep the SHA-pinned actions up to date, with a cooldown for the same reason as deps-pr.yml.
+  # The flake inputs, the nvfetcher sources and the crates (Cargo.lock) are updated by
+  # deps-snapshot.yml and deps-pr.yml in one pull request, which GITHUB_TOKEN can make, but not
+  # one that changes .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
