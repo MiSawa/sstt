@@ -26,5 +26,11 @@ rustPlatform.buildRustPackage {
   buildInputs = [ alsa-lib ];
   preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
   env.SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
-  meta.mainProgram = "sstt-daemon";
+  meta = {
+    mainProgram = "sstt-daemon";
+    license = with lib.licenses; [
+      mit
+      asl20
+    ];
+  };
 }

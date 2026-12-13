@@ -29,4 +29,8 @@ stdenv.mkDerivation {
     wayland
     wayland-protocols
   ];
+  meta.license = with lib.licenses; [
+    mit
+    asl20
+  ];
 }
