@@ -1,0 +1,42 @@
+name: Free disk space
+description: >
+  Delete toolchains of the runner image that the build does not use, as the Nix store needs the
+  room. It takes minutes, so `start` runs it in the background, and
+  `wait`, before the build, waits for it: at most 10 minutes, after which it deletes them itself
+  (the background process may have been stopped). Both print the free space.
+
+inputs:
+  step:
+    description: "`start` or `wait`."
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+        DIRS: /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/boost /opt/hostedtoolcache
+      run: |
+        marker=$RUNNER_TEMP/disk-freed
+        case $STEP in
+        start)
+          nohup setsid sudo bash -c "rm -rf $DIRS; touch '$marker'" >/dev/null 2>&1 &
+          ;;
+        wait)
+          for _ in $(seq 600); do
+            [[ -e $marker ]] && break
+            sleep 1
+          done
+          if [[ ! -e $marker ]]; then
+            echo "::warning::The disk space was not freed in the background; freeing it now."
+            # shellcheck disable=SC2086 # the directories, split
+            sudo rm -rf $DIRS || true
+          fi
+          ;;
+        *)
+          echo "::error::Unknown step: $STEP"
+          exit 1
+          ;;
+        esac
+        df -h /
