@@ -1,6 +1,6 @@
 # SSTT
 
-*S*imple *S*peech *t*o *T*ext input method
+**S**imple **S**peech **t**o **T**ext input method
 
 ## これは何？
 
