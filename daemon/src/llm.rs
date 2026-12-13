@@ -494,7 +494,7 @@ mod tests {
     fn a_candidate_on_several_lines_becomes_one_line() {
         assert_eq!(
             split_candidates("今日は、\n晴れです。\r\nHello\nworld\u{2028}!", "raw"),
-            vec!["今日は、晴れです。Hello world!"]
+            vec!["今日は、晴れです。Hello world !"]
         );
     }
 

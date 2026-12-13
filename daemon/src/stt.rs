@@ -23,6 +23,17 @@ pub fn parse_response(body: &str) -> Result<String> {
     Ok(join_lines(&response.text))
 }
 
+/// Kana, CJK ideographs and fullwidth or CJK punctuation, which are written without spaces.
+fn is_unspaced(c: char) -> bool {
+    matches!(c,
+        '\u{3000}'..='\u{30FF}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF00}'..='\u{FFEF}'
+        | '\u{20000}'..='\u{2FFFF}')
+}
+
 /// Joins the lines of `text` into one at every kind of line break, so a commit never acts as Enter.
 pub fn join_lines(text: &str) -> String {
     let breaks = [
@@ -30,15 +41,9 @@ pub fn join_lines(text: &str) -> String {
     ];
     let mut out = String::new();
     for line in text.split(breaks).map(str::trim).filter(|l| !l.is_empty()) {
-        let needs_space = out
-            .chars()
-            .last()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-            && line
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-        if needs_space {
+        let before = out.chars().last();
+        let after = line.chars().next();
+        if before.is_some_and(|c| !is_unspaced(c)) && after.is_some_and(|c| !is_unspaced(c)) {
             out.push(' ');
         }
         out.push_str(line);
@@ -298,6 +303,16 @@ mod tests {
             "a b c d e f g h"
         );
         assert_eq!(join_lines("もって、\u{2028}この夏の"), "もって、この夏の");
+    }
+
+    #[test]
+    fn a_break_gets_a_space_unless_a_side_is_written_without_spaces() {
+        assert_eq!(join_lines("Hello.\nWorld"), "Hello. World");
+        assert_eq!(join_lines("yes,\nplease"), "yes, please");
+        assert_eq!(join_lines("café\nbar"), "café bar");
+        assert_eq!(join_lines("안녕\n하세요"), "안녕 하세요");
+        assert_eq!(join_lines("今日は\nOK"), "今日はOK");
+        assert_eq!(join_lines("OK\n今日"), "OK今日");
     }
 
     #[test]
