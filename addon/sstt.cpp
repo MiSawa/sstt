@@ -92,7 +92,7 @@ FCITX_CONFIGURATION(
     Option<bool> showInterim{this, "ShowInterim",
                              _("Show the text heard so far while recording"),
                              true};
-    Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::PushToTalk};
+    Option<HotkeyMode> mode{this, "Mode", _("Mode"), HotkeyMode::TapOrHold};
     Option<int, IntConstrain> tapMilliseconds{
         this, "TapMilliseconds",
         _("Release within this time to keep recording (TapOrHold)"), 300,
