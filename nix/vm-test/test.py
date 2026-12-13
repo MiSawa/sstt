@@ -340,7 +340,7 @@ try:
     machine.log("cpu flags: " + machine.succeed("grep -o -w -E 'avx2|fma|f16c|bmi2' /proc/cpuinfo | sort | uniq -c"))
 
     machine.succeed(f"su - alice -c 'touch {OUT}'")
-    machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 G_MESSAGES_DEBUG=all setsid gnome-text-editor {OUT} >{EDITOR_LOG} 2>&1 &"))
+    machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 setsid gnome-text-editor {OUT} >{EDITOR_LOG} 2>&1 &"))
     retry(
         lambda _: "out.txt"
         in shell_eval("global.get_window_actors().map(a => a.meta_window.title).join()"),
