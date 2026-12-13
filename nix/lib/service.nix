@@ -5,11 +5,10 @@
 }:
 {
   # `stt` is name -> the entry's TOML table; the names, taken in alphabetical order, are the `[[stt]]` names and the config order.
-  # An entry with no `type`, or `"worker"`, runs `speech worker` on its `model` (`defaultModel` when it has none).
+  # An entry with no `type`, or `"worker"`, runs `speech worker` on its `model`, which it must have.
   configFile =
     {
       speech,
-      defaultModel,
       stt,
       settings ? { },
     }:
@@ -30,7 +29,7 @@
             }
             // value
             // {
-              model = "${value.model or defaultModel}";
+              model = "${value.model}";
             }
           else
             value

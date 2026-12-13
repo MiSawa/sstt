@@ -3,13 +3,13 @@
   perSystem =
     { pkgs, self', ... }:
     let
-      homeManagerActivation =
+      homeManagerConfig =
         sstt:
         (inputs.home-manager.lib.homeManagerConfiguration {
           inherit pkgs;
           modules = [
             self.homeManagerModules.default
-            {
+            ({ config, ... }: {
               home = {
                 username = "alice";
                 homeDirectory = "/home/alice";
@@ -21,12 +21,23 @@
               };
               services.sstt = {
                 enable = true;
-                stt.haas-ja.options.language = "ja";
+                stt.haas-ja = {
+                  model = config.services.sstt.models.haas-ja;
+                  options.language = "ja";
+                };
               }
               // sstt;
-            }
+            })
           ];
-        }).activationPackage;
+        });
+      homeManagerActivation = sstt: (homeManagerConfig sstt).activationPackage;
+      # A worker entry without `model` must fail the module's assertions.
+      noModelAssertion =
+        let
+          r = builtins.tryEval (homeManagerActivation { stt.nomodel = { }; }).drvPath;
+        in
+        assert !r.success;
+        pkgs.runCommand "home-manager-no-model-assertion" { } "touch $out";
     in
     {
       checks = {
@@ -47,6 +58,8 @@
         home-manager-activation = homeManagerActivation { };
 
         home-manager-activation-vulkan = homeManagerActivation { backend = "vulkan"; };
+
+        home-manager-no-model-assertion = noModelAssertion;
       };
     };
 }

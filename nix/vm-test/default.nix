@@ -15,7 +15,6 @@
       sstt = pkgs.callPackage ../lib/service.nix { };
       configFile = sstt.configFile {
         speech = self'.packages.speech-cpp;
-        defaultModel = self'.packages.model-qwen3-asr-0_6b;
         stt = {
           qwen = {
             model = self'.packages.model-qwen3-asr-0_6b;

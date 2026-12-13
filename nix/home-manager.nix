@@ -15,7 +15,6 @@
       configFile = service.configFile {
         inherit (cfg) settings stt;
         inherit (cfg.packages) speech;
-        defaultModel = models.haas-ja;
       };
       unit = service.service {
         daemon = cfg.packages.daemon;
@@ -58,15 +57,21 @@
           };
         };
 
+        models = lib.mkOption {
+          type = lib.types.attrsOf lib.types.package;
+          readOnly = true;
+          default = models;
+          defaultText = lib.literalExpression "the models pinned in nix/drv/models.nix";
+          description = "The GGUF models pinned by hash, to name in a worker entry's `model`: `${lib.concatStringsSep "`, `" (lib.attrNames models)}`.";
+        };
+
         stt = lib.mkOption {
           type = lib.types.attrsOf (pkgs.formats.toml { }).type;
-          default = {
-            haas-ja = { };
-          };
-          defaultText = lib.literalExpression "{ haas-ja = { }; }";
+          default = { };
           example = lib.literalExpression ''
             {
               haas-ja = {
+                model = config.services.sstt.models.haas-ja;
                 priority = 1;
                 options.language = "ja";
               };
@@ -79,7 +84,7 @@
               };
             }
           '';
-          description = "The transcriptions, each a `[[stt]]` table of the daemon's config.toml named by its attribute name; the daemon runs the first one at the end of a recording and the others when the user first asks for the next candidate. An entry without `type`, or with `type = \"worker\"`, runs speech.cpp's `speech worker` and takes a `model` ending in .gguf, Haas-ja-v1.0 (Q8_0) fetched by hash when it has none. Entries of equal `priority` (larger first, default 0) are ordered by what the user commits, and by name until then.";
+          description = "The transcriptions, each a `[[stt]]` table of the daemon's config.toml named by its attribute name; the daemon runs the first one at the end of a recording and the others when the user first asks for the next candidate. An entry without `type`, or with `type = \"worker\"`, runs speech.cpp's `speech worker` and needs a `model` ending in .gguf and has no default; `config.services.sstt.models.<name>` are the pinned ones. Entries of equal `priority` (larger first, default 0) are ordered by what the user commits, and by name until then.";
         };
 
         settings = lib.mkOption {
@@ -93,6 +98,23 @@
       };
 
       config = lib.mkIf cfg.enable {
+        assertions =
+          let
+            noModel = lib.attrNames (
+              lib.filterAttrs (_: v: (v.type or "worker") == "worker" && !(v ? model)) cfg.stt
+            );
+          in
+          [
+            {
+              assertion = cfg.stt != { };
+              message = "services.sstt.stt is empty: add a transcription, e.g. stt.haas-ja.model = config.services.sstt.models.haas-ja;";
+            }
+            {
+              assertion = noModel == [ ];
+              message = "services.sstt.stt: worker entries without `model`: ${lib.concatStringsSep ", " noModel}; set it, e.g. config.services.sstt.models.haas-ja";
+            }
+          ];
+
         i18n.inputMethod.fcitx5.addons = [ cfg.packages.addon ];
 
         systemd.user.services.sstt-daemon = {
