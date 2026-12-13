@@ -54,13 +54,13 @@ pub struct Worker {
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Load {
-    #[default]
     Startup,
+    #[default]
     FirstUse,
 }
 
 fn default_idle_timeout_secs() -> u64 {
-    600
+    120
 }
 
 fn default_command() -> String {
@@ -456,20 +456,20 @@ mod tests {
         assert_eq!(worker.model, PathBuf::from("/m/haas.gguf"));
         assert_eq!(worker.options["language"], "ja");
         assert_eq!(worker.options["keywords"], "Haas=ハース");
-        assert_eq!(worker.load, Load::Startup);
-        assert_eq!(worker.idle_timeout_secs, 600);
+        assert_eq!(worker.load, Load::FirstUse);
+        assert_eq!(worker.idle_timeout_secs, 120);
     }
 
     #[test]
     fn the_load_time_and_idle_timeout_are_settings() {
         let config = parse(
-            "[[stt]]\nname = \"x\"\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"first_use\"\nidle_timeout_secs = 0\n",
+            "[[stt]]\nname = \"x\"\ntype = \"worker\"\nmodel = \"/m.gguf\"\nload = \"startup\"\nidle_timeout_secs = 0\n",
         )
         .unwrap();
         let Stt::Worker(worker) = config.stt[0].engine.clone() else {
             panic!("{:?}", config.stt)
         };
-        assert_eq!(worker.load, Load::FirstUse);
+        assert_eq!(worker.load, Load::Startup);
         assert_eq!(worker.idle_timeout_secs, 0);
         assert!(
             parse(
