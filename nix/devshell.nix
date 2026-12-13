@@ -172,6 +172,11 @@
             }
             {
               category = "maintenance";
+              package = self'.packages.update-lockfiles;
+              help = "update flake.lock, Cargo.lock and the pins in nix/_sources (uses GITHUB_TOKEN when set)";
+            }
+            {
+              category = "maintenance";
               name = "nvfetcher";
               help = "update the pins in nix/_sources to the latest speech.cpp release and model commits (uses GITHUB_TOKEN when set)";
               command = ''
