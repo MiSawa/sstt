@@ -1,16 +1,24 @@
 name: check
 
-# Run from the Actions tab only: a run builds speech.cpp twice (CPU and Vulkan) and the daemon,
-# and one per push would spend the free minutes.
+# Every push to master, every pull request and a run from the Actions tab. A run builds speech.cpp
+# twice (CPU and Vulkan) and the daemon, which the free minutes of a public repository cover.
 on:
+  push:
+    branches: [master, main]
+    paths-ignore:
+      - README.md
+      - LICENSE-*
+  pull_request:
+    paths-ignore:
+      - README.md
+      - LICENSE-*
   workflow_dispatch:
 
-# One run at a time for a ref. A run that waits is replaced by a newer one, but the run that is
-# going is not cancelled: the minutes it has used are spent, and letting it finish saves the cache
-# for the next run.
+# One run at a time for a pull request or a ref: a newer push cancels the run that is going. The
+# cache key does not change with an edit of a .rs file (measured), so a cancelled run loses little.
 concurrency:
-  group: check-${{ github.ref }}
-  cancel-in-progress: false
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -23,13 +31,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The Nix store of the checks needs about 15 GiB with what they are built from (measured
       # locally), against about 15 GB left on the runner at the start.
       - uses: ./.github/actions/free-disk-space
         with:
           step: start
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       # Every check, so that one that is added later is built without a change of this file. One
       # job, so that one cache is restored and nothing is restored twice.
       - name: List the checks
@@ -68,7 +76,7 @@ jobs:
           read -ra targets <<<"$TARGETS"
           .github/actions/nix-cache/save.sh "$CACHE_DIR" "${targets[@]}"
       - if: ${{ !cancelled() && steps.write-cache.outcome == 'success' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.nix-cache.outputs.cache-dir }}
           key: ${{ steps.nix-cache.outputs.key }}
