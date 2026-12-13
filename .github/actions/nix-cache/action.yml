@@ -1,0 +1,79 @@
+name: Restore the Nix cache
+description: >
+  Restore the store paths that the given checks are built from and that no public binary cache
+  has (speech.cpp and the models, the vendored crates, the toolchain), kept as a file-based
+  binary cache in the GitHub Actions cache, and make it a substituter of the later steps. The key
+  is a hash of those store paths (paths.sh key), so it changes when they do (Cargo.lock,
+  Cargo.toml, flake.lock, nix/_sources, the Nix files) and never with the code alone, and of the
+  files of this directory, so that a change of how it is made is a new key. On a miss the last
+  cache of the job is restored instead, for what of it is still the same (the toolchain, most
+  vendored crates); the job then saves a new one with the save step of this directory.
+
+inputs:
+  name:
+    description: The name of the cache (the job), the start of its key.
+    required: true
+  installables:
+    description: The installables that the job builds, separated by spaces.
+    required: true
+
+outputs:
+  cache-hit:
+    description: "'true' if the cache of this key was restored."
+    value: ${{ steps.restore.outputs.cache-hit }}
+  key:
+    description: The key that the cache is saved under.
+    value: ${{ steps.key.outputs.key }}
+  cache-dir:
+    description: The directory of the file-based binary cache.
+    value: ${{ steps.key.outputs.cache-dir }}
+
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        INSTALLABLES: ${{ inputs.installables }}
+        NAME: ${{ inputs.name }}
+      run: |
+        read -ra installables <<<"$INSTALLABLES"
+        hash=$("$GITHUB_ACTION_PATH/paths.sh" key "${installables[@]}")
+        # A hash of this directory too, so that a change of how the archive is made (paths.sh,
+        # save.sh) is a new key: with the same key the archive made the old way would be restored
+        # for ever, as an archive saved under a key is never written again.
+        version=$(cat "$GITHUB_ACTION_PATH"/action.yml "$GITHUB_ACTION_PATH"/*.sh | sha256sum | cut -c1-8)
+        cache_dir="$HOME/.cache/nix-cache-$NAME"
+        mkdir -p "$cache_dir"
+        # The file that says what a binary cache is, written here by the runner's user: the daemon
+        # would write it as root at the first use and leave the directory with another owner.
+        # save.sh removes the directory and nix copy writes this file again.
+        printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n' >"$cache_dir/nix-cache-info"
+        {
+          echo "key=nix-$NAME-$version-$hash"
+          echo "prefix=nix-$NAME-$version-"
+          echo "cache-dir=$cache_dir"
+        } >>"$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.key.outputs.cache-dir }}
+        key: ${{ steps.key.outputs.key }}
+        # Only an archive made the same way (the version in the key). One made another way is not
+        # restored, so that what was wrong with it is not kept; the first run after a change of
+        # this directory builds what it needs, and saves its own.
+        restore-keys: ${{ steps.key.outputs.prefix }}
+    # A substituter of every later nix command (the runner's user is trusted, so the daemon takes
+    # it from the client), before cache.nixos.org (priority 40), which has none of its paths. Not
+    # signed, and it need not be: the cache is ours, and the runner is its only user. With
+    # fallback, an archive that is broken is no failure: what it cannot give is built.
+    - shell: bash
+      env:
+        CACHE_DIR: ${{ steps.key.outputs.cache-dir }}
+      run: |
+        {
+          echo "NIX_CONFIG<<EOF"
+          echo "extra-substituters = file://$CACHE_DIR?trusted=true&priority=30"
+          echo "fallback = true"
+          echo "EOF"
+        } >>"$GITHUB_ENV"
