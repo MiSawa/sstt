@@ -1,0 +1,32 @@
+name: advisories
+
+# The advisories of the dependencies in Cargo.lock (RustSec). They need the network, which a Nix
+# check does not have, so they run here and not in `nix flake check`.
+on:
+  workflow_dispatch:
+  # A new advisory can appear without a change in this repository.
+  schedule:
+    - cron: "41 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      # cargo-deny and cargo of the nixpkgs in flake.lock, from the public binary cache: nothing
+      # is built, and the dev shell is not fetched. Should a newer advisory database need a newer
+      # cargo-deny than that, the run fails to read it, and updating flake.lock is the fix.
+      - name: Check
+        run: >
+          nix shell --inputs-from .
+          nixpkgs#cargo-deny
+          nixpkgs#cargo
+          --command cargo deny check advisories
