@@ -24,6 +24,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+      # The Nix store of the checks needs about 15 GiB with what they are built from (measured
+      # locally), against about 15 GB left on the runner at the start.
+      - uses: ./.github/actions/free-disk-space
+        with:
+          step: start
       - uses: cachix/install-nix-action@v31
       # Every check, so that one that is added later is built without a change of this file. One
       # job, so that one cache is restored and nothing is restored twice.
@@ -40,6 +45,9 @@ jobs:
         with:
           name: check
           installables: ${{ env.TARGETS }}
+      - uses: ./.github/actions/free-disk-space
+        with:
+          step: wait
       - id: build
         name: Build the checks
         run: |
