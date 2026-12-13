@@ -1,0 +1,66 @@
+name: check
+
+# Run from the Actions tab only: a run builds speech.cpp twice (CPU and Vulkan) and the daemon,
+# and one per push would spend the free minutes.
+on:
+  workflow_dispatch:
+
+# One run at a time for a ref. A run that waits is replaced by a newer one, but the run that is
+# going is not cancelled: the minutes it has used are spent, and letting it finish saves the cache
+# for the next run.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# The vm-text-editor and vm-labwc tests (the NixOS virtual machine, about 10 and 1.5 minutes
+# locally) are packages, not checks, so they are not built here: run them locally.
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      # Every check, so that one that is added later is built without a change of this file. One
+      # job, so that one cache is restored and nothing is restored twice.
+      - name: List the checks
+        run: |
+          mapfile -t targets < <(
+            nix eval --json .#checks.x86_64-linux --apply builtins.attrNames |
+              jq -r '.[] | ".#checks.x86_64-linux." + .'
+          )
+          printf '%s\n' "${targets[@]}"
+          echo "TARGETS=${targets[*]}" >>"$GITHUB_ENV"
+      - id: nix-cache
+        uses: ./.github/actions/nix-cache
+        with:
+          name: check
+          installables: ${{ env.TARGETS }}
+      - id: build
+        name: Build the checks
+        run: |
+          read -ra targets <<<"$TARGETS"
+          nix build --no-link --keep-going --print-build-logs "${targets[@]}"
+      - name: Show the disk space left
+        if: ${{ always() }}
+        run: df -h /
+      # Written when the key missed and the build ran, also when a check failed (speech.cpp and
+      # the models were built; save.sh fails when they were not), but not when the run was
+      # cancelled or timed out.
+      - id: write-cache
+        name: Write the Nix cache
+        if: ${{ !cancelled() && steps.nix-cache.outputs.cache-hit != 'true' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') }}
+        env:
+          CACHE_DIR: ${{ steps.nix-cache.outputs.cache-dir }}
+        run: |
+          read -ra targets <<<"$TARGETS"
+          .github/actions/nix-cache/save.sh "$CACHE_DIR" "${targets[@]}"
+      - if: ${{ !cancelled() && steps.write-cache.outcome == 'success' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.nix-cache.outputs.cache-dir }}
+          key: ${{ steps.nix-cache.outputs.key }}
