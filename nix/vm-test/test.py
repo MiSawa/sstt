@@ -199,29 +199,11 @@ def dictations_sent(since):
     return [b for b in sent if "<instruction>" not in b["messages"][-1]["content"]]
 
 
-# The addon reads PRIMARY with a 100 ms limit and refuses the rewrite when the owner is slower, which a
-# busy VM does to Firefox and Text Editor now and then. That refusal is logged with this reason.
-PRIMARY_SLOW = "PRIMARY did not answer within 100 ms"
-
-
-def hold_until(hold_ms, key, went_on):
-    """Hold key until went_on() says the request went on. Hold it again only when the addon refused
-    because PRIMARY was too slow, which says nothing about the request."""
-    for attempt in range(1, 6):
-        slow = count(PRIMARY_SLOW)
-        hold_f8(hold_ms, key)
-        retry(lambda _: went_on() or count(PRIMARY_SLOW) > slow, 120)
-        if went_on():
-            return
-        machine.log(f"{PRIMARY_SLOW} (attempt {attempt}); holding {key} again")
-    raise AssertionError(f"{PRIMARY_SLOW}, 5 times")
-
-
 def dictate(wav, hold_ms=800, key="f8"):
     machine.succeed(f"ln -sf {wav} /tmp/sstt-input.wav")
     n = count("aux: 録音中…")
-    hold_until(hold_ms, key, lambda: count("aux: 録音中…") > n)
-    machine.log("saw: recording")
+    hold_f8(hold_ms, key)
+    wait_log("aux: 録音中…", n, "recording")
     return n
 
 
@@ -1468,14 +1450,9 @@ try:
         time.sleep(0.5)
         requests = len(mock_requests().splitlines())
         shown = count("1 candidate(s), window")
-        # Each refusal for a slow PRIMARY shows the aux message too, so those are taken out of the count.
-        refused = count("aux: 書き換えるには") - count(PRIMARY_SLOW)
-        hold_until(
-            800,
-            "f9",
-            lambda: count("1 candidate(s), window") > shown
-            or count("aux: 書き換えるには") - count(PRIMARY_SLOW) > refused,
-        )
+        refused = count("aux: 書き換えるには")
+        hold_f8(800, "f9")
+        retry(lambda _: count("1 candidate(s), window") > shown or count("aux: 書き換えるには") > refused, 120)
         sent = rewrites_sent(requests)
         if not sent:
             return None
