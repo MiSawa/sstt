@@ -32,8 +32,20 @@ def key_event(qcode, down):
     qmp.send("input-send-event", args)
 
 
+held_until = 0.0
+
+
 def hold_f8(ms, key="f8"):
+    global held_until
     machine.send_monitor_command(f"sendkey {key} {ms}")
+    held_until = time.monotonic() + ms / 1000
+
+
+def wait_released():
+    # The key is held for ms by QEMU after the command returns. The compositor repeats a held key to
+    # whatever has focus, so a window closed before the release hands the repeat to the editor,
+    # which starts a recording of its own.
+    time.sleep(max(0.0, held_until - time.monotonic()) + 0.2)
 
 
 def wait_log(pattern, before, what, timeout=60):
@@ -1353,7 +1365,7 @@ try:
         started = count("-> Recording")
         hold_f8(800, "f9")
         wait_log("aux: 書き換えるには", shown, "rewrite refused in foot", 30)
-        time.sleep(0.5)
+        wait_released()
         assert count("-> Recording") == started
         machine.succeed(as_alice("pkill -x foot"))
         retry(lambda _: "alice@machine" not in titles(), 60)
