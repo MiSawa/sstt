@@ -62,8 +62,14 @@
                   (lib.getDev pkgs.libxcb)
                   (lib.getDev pkgs.wayland)
                   (lib.getDev pkgs.wayland-scanner)
+                  (lib.getDev pkgs.libxau)
+                  (lib.getDev pkgs.libxdmcp)
+                  (lib.getDev pkgs.libffi)
                 ])
-                (lib.makeSearchPath "share/pkgconfig" [ pkgs.wayland-protocols ])
+                (lib.makeSearchPath "share/pkgconfig" [
+                  pkgs.wayland-protocols
+                  pkgs.xorgproto
+                ])
               ];
             }
             {
