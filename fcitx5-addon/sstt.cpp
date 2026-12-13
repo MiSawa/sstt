@@ -96,7 +96,13 @@ FCITX_CONFIGURATION(
     Option<int, IntConstrain> tapMilliseconds{
         this, "TapMilliseconds",
         _("Release within this time to keep recording (TapOrHold)"), 300,
-        IntConstrain(50, 2000)};);
+        IntConstrain(50, 2000)};
+    // The read is synchronous on fcitx5's event loop: input waits up to this
+    // long while a slow PRIMARY owner answers.
+    Option<int, IntConstrain> primaryTimeoutMilliseconds{
+        this, "PrimaryTimeoutMilliseconds",
+        _("Wait this long for the selection's owner to hand over PRIMARY"), 500,
+        IntConstrain(50, 5000)};);
 
 } // namespace fcitx
 
@@ -120,7 +126,6 @@ constexpr uint64_t kAuxLifetimeUsec = 3'000'000;
 // How long before the last unreported caret move, or the last surrounding text
 // report, PRIMARY may have changed and still be this field's selection.
 constexpr uint64_t kPrimaryLeadUsec = 300'000;
-constexpr uint64_t kPrimaryReadUsec = 100'000;
 constexpr uint32_t kPrimaryMaxWords = 4 * 1024 * 1024;
 constexpr size_t kContextBeforeChars = 500;
 constexpr size_t kContextAfterChars = 200;
@@ -178,7 +183,7 @@ struct Reported {
 // What reading PRIMARY gave: its text, or why it is not used.
 struct PrimaryRead {
   std::string text;
-  const char *refusal = nullptr;
+  std::string refusal; // empty when PRIMARY was read
 };
 
 PrimaryRead primaryText(std::string text) {
@@ -188,7 +193,7 @@ PrimaryRead primaryText(std::string text) {
   if (!fcitx::utf8::validate(text)) {
     return {{}, "PRIMARY is not UTF-8"};
   }
-  return {std::move(text), nullptr};
+  return {std::move(text), {}};
 }
 
 // Reads PRIMARY at once on a connection of its own. fcitx5's xcb module reads
@@ -197,9 +202,9 @@ PrimaryRead primaryText(std::string text) {
 // that comes after the deadline from answering the next read.
 class PrimaryReader {
 public:
-  explicit PrimaryReader(const std::string &display)
-      : conn_(xcb_connect(display.c_str(), &screen_)),
-        deadline_(fcitx::now(CLOCK_MONOTONIC) + kPrimaryReadUsec) {}
+  PrimaryReader(const std::string &display, int timeoutMs)
+      : conn_(xcb_connect(display.c_str(), &screen_)), timeoutMs_(timeoutMs),
+        deadline_(fcitx::now(CLOCK_MONOTONIC) + timeoutMs * 1000ULL) {}
   ~PrimaryReader() { xcb_disconnect(conn_); }
   PrimaryReader(const PrimaryReader &) = delete;
   PrimaryReader &operator=(const PrimaryReader &) = delete;
@@ -283,7 +288,8 @@ private:
     xcb_flush(conn_);
     auto *notify = waitForNotify();
     if (!notify) {
-      refusal_ = "PRIMARY did not answer within 100 ms";
+      refusal_ =
+          "PRIMARY did not answer within " + std::to_string(timeoutMs_) + " ms";
       return std::nullopt;
     }
     const bool converted = notify->property != XCB_ATOM_NONE;
@@ -328,10 +334,11 @@ private:
 
   int screen_ = 0;
   xcb_connection_t *conn_;
+  int timeoutMs_;
   uint64_t deadline_;
   xcb_window_t window_ = XCB_NONE;
   Atoms atoms_{};
-  const char *refusal_ = nullptr;
+  std::string refusal_;
 };
 
 // PRIMARY through ext-data-control-v1, on a Wayland connection of its own.
@@ -393,7 +400,8 @@ public:
   WaylandPrimary(const WaylandPrimary &) = delete;
   WaylandPrimary &operator=(const WaylandPrimary &) = delete;
 
-  PrimaryRead read() {
+  PrimaryRead read(int timeoutMs) {
+    timeoutMs_ = timeoutMs;
     if (!primary_) {
       return {{}, "nothing holds PRIMARY"};
     }
@@ -410,7 +418,7 @@ public:
     if (!mime) {
       return {{}, "PRIMARY offers no text"};
     }
-    const auto deadline = fcitx::now(CLOCK_MONOTONIC) + kPrimaryReadUsec;
+    const auto deadline = fcitx::now(CLOCK_MONOTONIC) + timeoutMs * 1000ULL;
     // Password managers mark a secret this way; fcitx5's clipboard does the
     // same check.
     if (offers(kPasswordHint)) {
@@ -457,7 +465,8 @@ private:
     for (;;) {
       const auto now = fcitx::now(CLOCK_MONOTONIC);
       if (now >= deadline) {
-        refusal_ = "PRIMARY did not answer within 100 ms";
+        refusal_ = "PRIMARY did not answer within " +
+                   std::to_string(timeoutMs_) + " ms";
         return std::nullopt;
       }
       pollfd fd{in.fd(), POLLIN, 0};
@@ -494,7 +503,8 @@ private:
   ext_data_control_device_v1 *device_ = nullptr;
   std::unique_ptr<Offer> incoming_, primary_;
   std::unique_ptr<fcitx::EventSourceIO> io_;
-  const char *refusal_ = nullptr;
+  int timeoutMs_ = 0;
+  std::string refusal_;
 };
 
 const wl_registry_listener WaylandPrimary::kRegistry{
@@ -923,6 +933,8 @@ private:
   void logConfig() const {
     SSTT_DEBUG() << "config: mode=" << fcitx::HotkeyModeToString(*config_.mode)
                  << " tap_ms=" << *config_.tapMilliseconds
+                 << " primary_timeout_ms="
+                 << *config_.primaryTimeoutMilliseconds
                  << " hotkey=" << fcitx::Key::keyListToString(*config_.hotkey)
                  << " rewrite_hotkey="
                  << fcitx::Key::keyListToString(*config_.rewriteHotkey)
@@ -1267,18 +1279,21 @@ private:
   std::optional<Selection> primaryOf(fcitx::InputContext *ic, const char *why,
                                      const char *stale) const {
     const char *unused = stale;
+    std::string refused;
     if (reportedSinceFocus_.get() != ic) {
       unused = "the field has never reported itself, so PRIMARY is not used";
     } else if (primaryChangedAt_ <= primaryIgnoredSince_) {
       unused = primaryUnchanged_;
     } else if (!unused) {
-      auto read =
-          wlPrimary_ ? wlPrimary_->read() : PrimaryReader(xcbDisplay_).read();
-      if (!read.refusal) {
+      const int timeout = *config_.primaryTimeoutMilliseconds;
+      auto read = wlPrimary_ ? wlPrimary_->read(timeout)
+                             : PrimaryReader(xcbDisplay_, timeout).read();
+      if (read.refusal.empty()) {
         SSTT_DEBUG() << "selection taken from PRIMARY (" << why << ")";
         return Selection{std::move(read.text), false};
       }
-      unused = read.refusal;
+      refused = std::move(read.refusal);
+      unused = refused.c_str();
     }
     SSTT_DEBUG() << "no selection: " << why << "; " << unused;
     return std::nullopt;
