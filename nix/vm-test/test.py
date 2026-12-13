@@ -111,7 +111,7 @@ def set_mode(mode):
     set_option("Mode", mode, f"config: mode={mode}")
     conf = machine.succeed("cat /home/alice/.config/fcitx5/conf/sstt.conf")
     machine.log(f"sstt.conf: {conf!r}")
-    assert (f"\nMode={mode}" in "\n" + conf) == (mode != "PushToTalk"), conf
+    assert (f"\nMode={mode}" in "\n" + conf) == (mode != "TapOrHold"), conf
 
 
 def set_tap_milliseconds(ms):
@@ -152,6 +152,20 @@ def dictate(wav, hold_ms=800, key="f8"):
     hold_f8(hold_ms, key)
     wait_log("aux: 録音中…", n, "recording")
     return n
+
+
+def warm_worker():
+    if machine.execute("pgrep -f '[s]peech worker'")[0] == 0:
+        return
+    ready = count("sstt-daemon: worker ready")
+    idle = count("-> Idle")
+    n = count("aux: 録音中…")
+    key_event("f8", True)
+    wait_log("aux: 録音中…", n, "recording")
+    wait_log("sstt-daemon: worker ready", ready, "worker loaded at the start of a recording", 300)
+    machine.send_key("esc")
+    wait_log("-> Idle", idle, "daemon back to Idle", 300)
+    key_event("f8", False)
 
 
 def select_inside(after, chosen):
@@ -265,10 +279,6 @@ try:
         timeout=60,
     )
     machine.log("cpu flags: " + machine.succeed("grep -o -w -E 'avx2|fma|f16c|bmi2' /proc/cpuinfo | sort | uniq -c"))
-    machine.wait_until_succeeds(
-        "journalctl _UID=" + UID + " --no-pager -o cat | grep -F 'sstt-daemon: worker ready'",
-        timeout=300,
-    )
 
     machine.succeed(f"su - alice -c 'touch {OUT}'")
     machine.succeed(as_alice(f"WAYLAND_DISPLAY=wayland-0 setsid gnome-text-editor {OUT} >/dev/null 2>&1 &"))
@@ -318,6 +328,7 @@ try:
 
     with subtest("while recording the daemon reads the recording again and the candidate is the whole recording"):
         clear_document()
+        warm_worker()
         machine.succeed(f"ln -sf {jfk} /tmp/sstt-input.wav")
         read = len(interim_readings())
         shown = count("interim shown")
@@ -385,6 +396,7 @@ try:
         assert saved_text() == "", saved_text()
 
     with subtest("Esc while transcribing"):
+        warm_worker()
         machine.succeed("pkill -STOP -f 'speech worker'")
         n = count("文字起こし中")
         c = count("1 candidate(s)")
@@ -580,7 +592,7 @@ try:
         time.sleep(0.5)
         save()
         assert "fellow Americans" in saved_text(), saved_text()
-        set_mode("PushToTalk")
+        set_mode("TapOrHold")
 
     with subtest("the refined candidate arrives second; Space then Enter commits it"):
         clear_document()
@@ -795,6 +807,7 @@ try:
             " --signal dev.sstt.Daemon1.Candidates \"uint64 $id\" \"[('FORGED', 'x')]\"; done"
         )
         machine.succeed("cat > /tmp/forge.sh <<'EOF'\n" + forge + "\nEOF")
+        warm_worker()
         machine.succeed("pkill -STOP -f 'speech worker'")
         n = count("文字起こし中")
         c = count("1 candidate(s)")
@@ -1208,7 +1221,6 @@ try:
 
     with subtest("TapOrHold: a short tap keeps recording and the next tap stops it"):
         clear_document()
-        set_mode("TapOrHold")
         set_tap_milliseconds(500)
         machine.succeed(f"ln -sf {jfk_head} /tmp/sstt-input.wav")
         n = count("aux: 録音中…")
@@ -1267,6 +1279,7 @@ try:
         machine.send_key("esc")
         machine.sleep(5)
         clear_document()
+        set_mode("TapOrHold")
 
     with subtest("a drag in the editor is not taken as a selection in another app"):
         clear_document()

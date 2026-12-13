@@ -155,7 +155,7 @@ def rewrite_over(select):
     refused = count("aux: 書き換えるには")
     machine.succeed("ln -sf " + jfk_head + " /tmp/sstt-input.wav")
     machine.send_monitor_command("sendkey f9 800")
-    retry(lambda _: count("1 candidate(s), window") > shown or count("aux: 書き換えるには") > refused, 120)
+    retry(lambda _: count("1 candidate(s), window") > shown or count("aux: 書き換えるには") > refused, 300)
     sent = rewrites_sent(requests)
     if not sent:
         return None
@@ -174,9 +174,6 @@ try:
     machine.wait_for_file(f"/run/user/{UID}/wayland-0")
     machine.wait_for_unit("default.target", "alice")
     machine.wait_until_succeeds(f"journalctl _UID={UID} --no-pager -o cat | grep -F 'sstt ready'", timeout=120)
-    machine.wait_until_succeeds(
-        f"journalctl _UID={UID} --no-pager -o cat | grep -F 'sstt-daemon: worker ready'", timeout=300
-    )
     machine.succeed("echo ok > /tmp/mock-mode")
 
     machine.succeed(
