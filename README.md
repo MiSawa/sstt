@@ -4,7 +4,7 @@
 
 ## これは何？
 
-自分用の音声入力ツール。fcitx の add on として実装されている。
+自分用の音声入力ツール。fcitx5 の addon として実装されている。
 
 ## Contribution
 
