@@ -61,6 +61,7 @@
                   (lib.getDev pkgs.alsa-lib)
                   (lib.getDev pkgs.libxcb)
                   (lib.getDev pkgs.wayland)
+                  (lib.getDev pkgs.wayland-scanner)
                 ])
                 (lib.makeSearchPath "share/pkgconfig" [ pkgs.wayland-protocols ])
               ];
