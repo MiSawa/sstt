@@ -14,8 +14,8 @@ stdenv.mkDerivation {
   pname = "fcitx5-sstt";
   version = "0.1.0";
   src = lib.fileset.toSource {
-    root = ../../addon;
-    fileset = ../../addon;
+    root = ../../fcitx5-addon;
+    fileset = ../../fcitx5-addon;
   };
   nativeBuildInputs = [
     cmake

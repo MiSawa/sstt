@@ -80,9 +80,9 @@
             {
               category = "addon";
               name = "addon-build";
-              help = "configure and build addon/ into $PRJ_ROOT/build";
+              help = "configure and build fcitx5-addon/ into $PRJ_ROOT/build";
               command = ''
-                cmake -S "$PRJ_ROOT/addon" -B "$PRJ_ROOT/build" && cmake --build "$PRJ_ROOT/build"
+                cmake -S "$PRJ_ROOT/fcitx5-addon" -B "$PRJ_ROOT/build" && cmake --build "$PRJ_ROOT/build"
               '';
             }
             {
