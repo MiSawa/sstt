@@ -19,7 +19,7 @@ use crate::{
     interim::Interim,
     llm,
     scores::Store,
-    session::{Action, Audio, Context, Event, Heard, Kind, Selection, Signal, State, step},
+    session::{Action, Audio, Context, Event, Kind, Selection, Signal, State, Transcribed, step},
     stt::Transcriber,
     worker::{Job, READING, Stop},
 };
@@ -156,7 +156,7 @@ impl Readings {
         state: &State,
         recorder: &Recorder,
         transcribers: &HashMap<String, Arc<Transcriber>>,
-        ready: &Option<watch::Receiver<bool>>,
+        awaited: &Awaited,
         events: &Events,
     ) {
         let State::Recording {
@@ -173,7 +173,7 @@ impl Readings {
         if !self.asked
             || *id != self.session
             || !transcriber.is_worker()
-            || !is_ready(ready)
+            || !awaited.is_ready()
             || self.out.contains(name)
         {
             return;
@@ -218,7 +218,9 @@ impl Readings {
             }
         };
         let owner = match state {
-            State::Recording { id, owner, .. } | State::Transcribing { id, owner, .. }
+            State::Recording { id, owner, .. }
+            | State::Finishing { id, owner, .. }
+            | State::Transcribing { id, owner, .. }
                 if *id == session && session == self.session =>
             {
                 owner
@@ -228,6 +230,33 @@ impl Readings {
         let changed = self.interim.is_new(&text);
         let (stable, tail) = self.interim.heard(text);
         changed.then_some((session, owner.clone(), stable, tail))
+    }
+}
+
+/// The transcriber whose loading the session shows to its owner, and whether it has loaded.
+#[derive(Default)]
+struct Awaited {
+    name: String,
+    /// `None` for a transcriber that needs no loading.
+    ready: Option<watch::Receiver<bool>>,
+}
+
+impl Awaited {
+    /// Asks the transcriber to load and starts watching it.
+    fn of(name: &str, transcriber: &Transcriber) -> Self {
+        transcriber.want();
+        let mut ready = transcriber.ready();
+        if let Some(ready) = ready.as_mut() {
+            ready.borrow_and_update();
+        }
+        Awaited {
+            name: name.to_owned(),
+            ready,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.as_ref().is_none_or(|r| *r.borrow())
     }
 }
 
@@ -275,7 +304,7 @@ pub async fn serve(
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let mut ready: Option<watch::Receiver<bool>> = None;
+    let mut awaited = Awaited::default();
     let mut readings = Readings::default();
     loop {
         let input = tokio::select! {
@@ -293,22 +322,22 @@ pub async fn serve(
                     } else if recorder.silent_for(limits.silence_seconds) {
                         Input::Event(Event::SilenceDetected { id })
                     } else {
-                        readings.start(&state, recorder, &transcribers, &ready, &events);
+                        readings.start(&state, recorder, &transcribers, &awaited, &events);
                         continue;
                     }
                 }
                 _ => continue,
             },
             changed = async {
-                match ready.as_mut() {
+                match awaited.ready.as_mut() {
                     Some(ready) => ready.changed().await,
                     None => std::future::pending().await,
                 }
             } => {
                 if changed.is_err() {
-                    ready = None;
+                    awaited.ready = None;
                 } else if let Some((id, owner)) = session(&state) {
-                    emit(&connection, &owner, id, Signal::Loading(!is_ready(&ready))).await;
+                    emit(&connection, &owner, id, Signal::Loading(!awaited.is_ready())).await;
                 }
                 continue;
             }
@@ -335,12 +364,7 @@ pub async fn serve(
             } => {
                 readings.begin(id, interim && matches!(kind, Kind::Dictate(_)));
                 let order = config::order(&entries, |name| scores.score(name));
-                let first = &transcribers[&order[0]];
-                first.want();
-                ready = first.ready();
-                if let Some(ready) = ready.as_mut() {
-                    ready.borrow_and_update();
-                }
+                awaited = Awaited::of(&order[0], &transcribers[&order[0]]);
                 Event::Start {
                     id,
                     owner,
@@ -357,10 +381,10 @@ pub async fn serve(
             log::debug!("{state:?} -> {next:?}");
         }
         let stopped_recording =
-            matches!(state, State::Recording { .. }) && matches!(next, State::Transcribing { .. });
+            matches!(state, State::Recording { .. }) && matches!(next, State::Finishing { .. });
         state = next;
         let mut late = vec![];
-        if (starting || stopped_recording) && !is_ready(&ready) {
+        if (starting || stopped_recording) && !awaited.is_ready() {
             late.extend(session(&state));
         }
         for action in actions {
@@ -382,26 +406,38 @@ pub async fn serve(
                         transcribers[&running.name].abort(running.job);
                     }
                 }
-                Action::BeginTranscription { name } => {
-                    transcriptions.retain(|running| !running.task.is_finished());
+                Action::FinishCapture => {
                     let recorder = capture.take();
-                    let before = match &state {
-                        State::Transcribing {
-                            kind: Kind::Dictate(context),
-                            ..
-                        } => context.before.clone(),
-                        _ => String::new(),
-                    };
-                    let transcriber = transcribers[&name].clone();
                     let events = events.clone();
-                    transcriptions.push(Running {
-                        name: name.clone(),
-                        job: id,
-                        task: tokio::spawn(async move {
-                            let outcome = first_heard(id, recorder, &transcriber, &before).await;
-                            events.heard(id, name, outcome);
-                        }),
+                    tokio::spawn(async move {
+                        let audio = match finish(recorder).await {
+                            Ok(audio) => audio,
+                            Err(e) => {
+                                events.send(Event::CaptureFailed {
+                                    id,
+                                    message: format!("{e:#}"),
+                                });
+                                return;
+                            }
+                        };
+                        events.send(Event::Captured { id, audio });
                     });
+                }
+                Action::BeginTranscription {
+                    name,
+                    audio,
+                    before,
+                } => {
+                    transcriptions.retain(|running| !running.task.is_finished());
+                    let transcriber = &transcribers[&name];
+                    if awaited.name != name {
+                        awaited = Awaited::of(&name, transcriber);
+                        if let Some((id, owner)) = session(&state) {
+                            let loading = Signal::Loading(!awaited.is_ready());
+                            emit(&connection, &owner, id, loading).await;
+                        }
+                    }
+                    transcriptions.push(begin(id, name, transcriber, audio, before, &events));
                 }
                 Action::BeginTranscriptions {
                     names,
@@ -410,18 +446,10 @@ pub async fn serve(
                 } => {
                     transcriptions.retain(|running| !running.task.is_finished());
                     for name in names {
-                        let transcriber = transcribers[&name].clone();
+                        let transcriber = &transcribers[&name];
                         transcriber.want();
-                        let events = events.clone();
                         let (audio, before) = (audio.clone(), before.clone());
-                        transcriptions.push(Running {
-                            name: name.clone(),
-                            job: id,
-                            task: tokio::spawn(async move {
-                                let outcome = transcribe(id, &transcriber, audio, &before).await;
-                                events.heard(id, name, outcome);
-                            }),
-                        });
+                        transcriptions.push(begin(id, name, transcriber, audio, before, &events));
                     }
                 }
                 Action::AbortRefinement => {
@@ -492,7 +520,7 @@ impl Events {
         let _ = self.0.send(input);
     }
 
-    fn heard(&self, id: u64, name: String, outcome: Result<Heard>) {
+    fn heard(&self, id: u64, name: String, outcome: Result<Transcribed>) {
         if let Err(e) = &outcome {
             log::warn!("the transcription {name} failed: {e:#}");
         }
@@ -504,24 +532,31 @@ impl Events {
     }
 }
 
-/// The first transcription reads the recording to its end, and nothing heard is a result with no text.
-async fn first_heard(
-    job: Job,
-    recorder: Option<Recorder>,
-    transcriber: &Transcriber,
-    before: &str,
-) -> Result<Heard> {
+/// Reads the recording to its end, off the event loop; `None` when it holds no speech.
+async fn finish(recorder: Option<Recorder>) -> Result<Option<Audio>> {
     let recorder = recorder.ok_or_else(|| anyhow::anyhow!("no capture"))?;
     let samples = tokio::task::spawn_blocking(move || recorder.finish()).await??;
-    let audio = Audio(samples.into());
-    if !has_speech(&audio.0) {
-        return Ok(Heard {
-            text: String::new(),
-            cut_short: false,
-            audio,
-        });
+    Ok(has_speech(&samples).then(|| Audio(samples.into())))
+}
+
+/// Runs the transcription `name` on `audio` and sends its result to the loop.
+fn begin(
+    job: Job,
+    name: String,
+    transcriber: &Arc<Transcriber>,
+    audio: Audio,
+    before: String,
+    events: &Events,
+) -> Running {
+    let (transcriber, events) = (transcriber.clone(), events.clone());
+    Running {
+        name: name.clone(),
+        job,
+        task: tokio::spawn(async move {
+            let outcome = transcribe(job, &transcriber, audio, &before).await;
+            events.heard(job, name, outcome);
+        }),
     }
-    transcribe(job, transcriber, audio, before).await
 }
 
 /// Waits for `work`; when it is still running after `limit`, calls `overdue` once and goes on waiting for it.
@@ -574,7 +609,7 @@ async fn transcribe(
     transcriber: &Transcriber,
     audio: Audio,
     before: &str,
-) -> Result<Heard> {
+) -> Result<Transcribed> {
     let transcript = transcriber
         .transcribe(job, audio.0.to_vec(), before)
         .await?;
@@ -582,10 +617,9 @@ async fn transcribe(
     if cut_short {
         log::warn!("the transcription was cut short ({:?})", transcript.stop);
     }
-    Ok(Heard {
+    Ok(Transcribed {
         text: transcript.text,
         cut_short,
-        audio,
     })
 }
 
@@ -593,6 +627,7 @@ fn session_id(state: &State) -> u64 {
     match state {
         State::Idle => 0,
         State::Recording { id, .. }
+        | State::Finishing { id, .. }
         | State::Transcribing { id, .. }
         | State::Rewriting { id, .. } => *id,
         State::Choosing(choosing) => choosing.id,
@@ -601,15 +636,11 @@ fn session_id(state: &State) -> u64 {
 
 fn session(state: &State) -> Option<(u64, String)> {
     match state {
-        State::Recording { id, owner, .. } | State::Transcribing { id, owner, .. } => {
-            Some((*id, owner.clone()))
-        }
+        State::Recording { id, owner, .. }
+        | State::Finishing { id, owner, .. }
+        | State::Transcribing { id, owner, .. } => Some((*id, owner.clone())),
         State::Idle | State::Rewriting { .. } | State::Choosing(_) => None,
     }
-}
-
-fn is_ready(ready: &Option<watch::Receiver<bool>>) -> bool {
-    ready.as_ref().is_none_or(|r| *r.borrow())
 }
 
 async fn emit_interim(connection: &Connection, to: &str, id: u64, stable: String, tail: String) {
@@ -682,12 +713,24 @@ mod tests {
         }
     }
 
+    fn finishing(id: u64) -> State {
+        State::Finishing {
+            id,
+            owner: ":1.5".into(),
+            kind: Kind::Dictate(Context::default()),
+            order: vec!["haas".into()],
+        }
+    }
+
     fn transcribing(id: u64) -> State {
         State::Transcribing {
             id,
             owner: ":1.5".into(),
             kind: Kind::Dictate(Context::default()),
+            audio: Audio(Arc::from(vec![])),
             order: vec!["haas".into()],
+            empty: 0,
+            failed: vec![],
         }
     }
 
@@ -704,7 +747,7 @@ mod tests {
 
     #[test]
     fn a_reading_while_recording_or_transcribing_is_sent_to_the_owner_and_frees_the_transcriber() {
-        for state in [recording(3), transcribing(3)] {
+        for state in [recording(3), finishing(3), transcribing(3)] {
             let mut readings = readings(3);
             assert_eq!(
                 readings.heard(&state, 3, "haas", text("ask not")),

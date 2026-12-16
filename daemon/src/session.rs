@@ -131,11 +131,24 @@ pub enum State {
         kind: Kind,
         order: Vec<String>,
     },
-    Transcribing {
+    /// The recording is being read to its end.
+    Finishing {
         id: u64,
         owner: String,
         kind: Kind,
         order: Vec<String>,
+    },
+    /// `order[0]` is running on `audio`; the names after it have not been asked.
+    Transcribing {
+        id: u64,
+        owner: String,
+        kind: Kind,
+        audio: Audio,
+        order: Vec<String>,
+        /// Transcriptions of this session that returned an empty text.
+        empty: usize,
+        /// Transcriptions of this session that failed, in the order tried.
+        failed: Vec<String>,
     },
     Rewriting {
         id: u64,
@@ -144,16 +157,16 @@ pub enum State {
     Choosing(Choosing),
 }
 
+/// What a transcription returned.
 #[derive(Clone, PartialEq)]
-pub struct Heard {
+pub struct Transcribed {
     pub text: String,
     pub cut_short: bool,
-    pub audio: Audio,
 }
 
-impl fmt::Debug for Heard {
+impl fmt::Debug for Transcribed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Heard(.., {:?}, {:?})", self.cut_short, self.audio)
+        write!(f, "Transcribed(.., {:?})", self.cut_short)
     }
 }
 
@@ -191,11 +204,16 @@ pub enum Event {
         id: u64,
         index: usize,
     },
-    /// A transcription finished; the one in `order[0]` is the first.
+    /// The recording was read to its end; `None` when it holds no speech.
+    Captured {
+        id: u64,
+        audio: Option<Audio>,
+    },
+    /// A transcription finished; the one in `order[0]` is the one the session waits for.
     Heard {
         id: u64,
         name: String,
-        outcome: Result<Heard, String>,
+        outcome: Result<Transcribed, String>,
     },
     Refined {
         id: u64,
@@ -219,9 +237,13 @@ pub enum Signal {
 pub enum Action {
     OpenCapture,
     DropCapture,
-    /// Run the first transcription on the recording being captured.
+    /// Read the recording to its end.
+    FinishCapture,
+    /// Run the transcription the session waits for.
     BeginTranscription {
         name: String,
+        audio: Audio,
+        before: String,
     },
     /// Run these concurrently on audio already captured.
     BeginTranscriptions {
@@ -269,6 +291,7 @@ fn teardown(state: &State) -> Vec<Action> {
     match state {
         State::Idle => vec![],
         State::Recording { .. } => vec![Action::DropCapture],
+        State::Finishing { .. } => vec![],
         State::Transcribing { .. } => vec![Action::AbortTranscriptions],
         State::Rewriting { .. } => vec![Action::AbortRefinement],
         State::Choosing(choosing) => {
@@ -284,10 +307,19 @@ fn teardown(state: &State) -> Vec<Action> {
     }
 }
 
+/// The text before the cursor that a transcription is given; a rewrite has none.
+fn before_of(kind: &Kind) -> String {
+    match kind {
+        Kind::Dictate(context) => context.before.clone(),
+        Kind::Rewrite(_) => String::new(),
+    }
+}
+
 fn current_id(state: &State) -> Option<u64> {
     match state {
         State::Idle => None,
         State::Recording { id, .. }
+        | State::Finishing { id, .. }
         | State::Transcribing { id, .. }
         | State::Rewriting { id, .. } => Some(*id),
         State::Choosing(choosing) => Some(choosing.id),
@@ -328,23 +360,53 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
             Event::Stop { id: stop }
             | Event::LimitReached { id: stop }
             | Event::SilenceDetected { id: stop },
-        ) if id == stop => {
-            let name = order[0].clone();
-            (
-                State::Transcribing {
-                    id,
-                    owner: owner.clone(),
-                    kind,
-                    order,
-                },
-                vec![
-                    emit(&owner, id, Signal::Transcribing),
-                    Action::BeginTranscription { name },
-                ],
-            )
-        }
+        ) if id == stop => (
+            State::Finishing {
+                id,
+                owner: owner.clone(),
+                kind,
+                order,
+            },
+            vec![
+                emit(&owner, id, Signal::Transcribing),
+                Action::FinishCapture,
+            ],
+        ),
         (
-            State::Recording { id, owner, .. },
+            State::Finishing {
+                id,
+                owner,
+                kind,
+                order,
+            },
+            Event::Captured { id: done, audio },
+        ) if id == done => match audio {
+            Some(audio) => {
+                let begin = Action::BeginTranscription {
+                    name: order[0].clone(),
+                    audio: audio.clone(),
+                    before: before_of(&kind),
+                };
+                (
+                    State::Transcribing {
+                        id,
+                        owner,
+                        kind,
+                        audio,
+                        order,
+                        empty: 0,
+                        failed: vec![],
+                    },
+                    vec![begin],
+                )
+            }
+            None => (
+                State::Idle,
+                vec![emit(&owner, id, Signal::Candidates(vec![]))],
+            ),
+        },
+        (
+            State::Recording { id, owner, .. } | State::Finishing { id, owner, .. },
             Event::CaptureFailed {
                 id: failed,
                 message,
@@ -355,7 +417,8 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
             (State::Idle, actions)
         }
         (
-            state @ (State::Transcribing { .. } | State::Rewriting { .. }),
+            state
+            @ (State::Finishing { .. } | State::Transcribing { .. } | State::Rewriting { .. }),
             Event::Choose { id: chosen, .. },
         ) if current_id(&state) == Some(chosen) => {
             let actions = teardown(&state);
@@ -393,61 +456,102 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
                 id,
                 owner,
                 kind,
-                order,
+                audio,
+                mut order,
+                mut empty,
+                mut failed,
             },
             Event::Heard {
-                id: done, outcome, ..
+                id: done,
+                name,
+                outcome,
             },
-        ) if id == done => match outcome {
-            Ok(heard) if !heard.text.is_empty() => match kind {
-                Kind::Dictate(context) => {
-                    let mut actions = vec![emit(
-                        &owner,
-                        id,
-                        Signal::Candidates(vec![(heard.text.clone(), order[0].clone())]),
-                    )];
-                    if heard.cut_short {
-                        actions.push(emit(&owner, id, Signal::Notice(CUT_SHORT.into())));
-                    }
-                    actions.push(Action::BeginRefinement {
-                        raw: heard.text.clone(),
-                        context: context.clone(),
-                    });
-                    let choosing = Choosing {
-                        id,
-                        owner,
-                        context,
-                        audio: heard.audio,
-                        candidates: vec![Candidate::heard(heard.text, order[0].clone())],
-                        rest: Rest::NotAsked(order[1..].to_vec()),
-                        heard: 1,
-                        refining: true,
+        ) if id == done && name == order[0] => {
+            let mut last_failure = None;
+            match outcome {
+                Ok(heard) if !heard.text.is_empty() => {
+                    return match kind {
+                        Kind::Dictate(context) => {
+                            let name = order[0].clone();
+                            let mut actions = vec![emit(
+                                &owner,
+                                id,
+                                Signal::Candidates(vec![(heard.text.clone(), name.clone())]),
+                            )];
+                            for failed in &failed {
+                                actions.push(emit(
+                                    &owner,
+                                    id,
+                                    Signal::Notice(failed_notice(failed)),
+                                ));
+                            }
+                            if heard.cut_short {
+                                actions.push(emit(&owner, id, Signal::Notice(CUT_SHORT.into())));
+                            }
+                            actions.push(Action::BeginRefinement {
+                                raw: heard.text.clone(),
+                                context: context.clone(),
+                            });
+                            let choosing = Choosing {
+                                id,
+                                owner,
+                                context,
+                                audio,
+                                candidates: vec![Candidate::heard(heard.text, name)],
+                                rest: Rest::NotAsked(order[1..].to_vec()),
+                                heard: empty + 1,
+                                refining: true,
+                            };
+                            (State::Choosing(choosing), actions)
+                        }
+                        Kind::Rewrite(selection) => {
+                            let instruction = heard.text;
+                            (
+                                State::Rewriting {
+                                    id,
+                                    owner: owner.clone(),
+                                },
+                                vec![
+                                    emit(&owner, id, Signal::Instruction(instruction.clone())),
+                                    Action::BeginRewrite {
+                                        selection,
+                                        instruction,
+                                    },
+                                ],
+                            )
+                        }
                     };
-                    (State::Choosing(choosing), actions)
                 }
-                Kind::Rewrite(selection) => {
-                    let instruction = heard.text;
-                    (
-                        State::Rewriting {
-                            id,
-                            owner: owner.clone(),
-                        },
-                        vec![
-                            emit(&owner, id, Signal::Instruction(instruction.clone())),
-                            Action::BeginRewrite {
-                                selection,
-                                instruction,
-                            },
-                        ],
-                    )
+                Ok(_) => empty += 1,
+                Err(message) => {
+                    failed.push(name);
+                    last_failure = Some(message);
                 }
-            },
-            Ok(_) => (
-                State::Idle,
-                vec![emit(&owner, id, Signal::Candidates(vec![]))],
-            ),
-            Err(message) => (State::Idle, vec![emit(&owner, id, Signal::Failed(message))]),
-        },
+            }
+            order.remove(0);
+            if let Some(next) = order.first() {
+                let begin = Action::BeginTranscription {
+                    name: next.clone(),
+                    audio: audio.clone(),
+                    before: before_of(&kind),
+                };
+                let state = State::Transcribing {
+                    id,
+                    owner,
+                    kind,
+                    audio,
+                    order,
+                    empty,
+                    failed,
+                };
+                return (state, vec![begin]);
+            }
+            let signal = match last_failure {
+                Some(message) if empty == 0 => Signal::Failed(message),
+                _ => Signal::Candidates(vec![]),
+            };
+            (State::Idle, vec![emit(&owner, id, signal)])
+        }
         (State::Choosing(choosing), Event::Heard { id, name, outcome }) if choosing.id == id => {
             rest_heard(choosing, name, outcome)
         }
@@ -489,7 +593,7 @@ pub fn step(state: State, event: Event) -> (State, Vec<Action>) {
 fn rest_heard(
     mut choosing: Choosing,
     name: String,
-    outcome: Result<Heard, String>,
+    outcome: Result<Transcribed, String>,
 ) -> (State, Vec<Action>) {
     let id = choosing.id;
     let Rest::Running(outstanding) = &mut choosing.rest else {
@@ -572,8 +676,8 @@ mod tests {
         }
     }
 
-    fn transcribing(id: u64) -> State {
-        State::Transcribing {
+    fn finishing(id: u64) -> State {
+        State::Finishing {
             id,
             owner: ":1.7".into(),
             kind: dictate(),
@@ -581,12 +685,62 @@ mod tests {
         }
     }
 
-    fn transcribing_rewrite(id: u64) -> State {
+    fn transcribing_names(id: u64, kind: Kind, names: &[&str]) -> State {
         State::Transcribing {
             id,
             owner: ":1.7".into(),
-            kind: rewrite(),
-            order: order(),
+            kind,
+            audio: AUDIO.clone(),
+            order: names.iter().map(|s| s.to_string()).collect(),
+            empty: 0,
+            failed: vec![],
+        }
+    }
+
+    fn transcribing(id: u64) -> State {
+        transcribing_names(id, dictate(), &["a", "b", "c"])
+    }
+
+    fn transcribing_rewrite(id: u64) -> State {
+        transcribing_names(id, rewrite(), &["a", "b", "c"])
+    }
+
+    /// The names tried so far: `empty` returned no text and `failed` failed, and `names` are still to run.
+    fn transcribing_after(kind: Kind, empty: usize, failed: &[&str], names: &[&str]) -> State {
+        let State::Transcribing {
+            id,
+            owner,
+            kind,
+            audio,
+            order,
+            ..
+        } = transcribing_names(1, kind, names)
+        else {
+            unreachable!()
+        };
+        State::Transcribing {
+            id,
+            owner,
+            kind,
+            audio,
+            order,
+            empty,
+            failed: failed.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn begin(name: &str) -> Action {
+        Action::BeginTranscription {
+            name: name.into(),
+            audio: AUDIO.clone(),
+            before: "before".into(),
+        }
+    }
+
+    fn captured(id: u64) -> Event {
+        Event::Captured {
+            id,
+            audio: Some(AUDIO.clone()),
         }
     }
 
@@ -656,10 +810,9 @@ mod tests {
         Event::Heard {
             id,
             name: name.into(),
-            outcome: Ok(Heard {
+            outcome: Ok(Transcribed {
                 text: text.into(),
                 cut_short: false,
-                audio: AUDIO.clone(),
             }),
         }
     }
@@ -733,16 +886,83 @@ mod tests {
     }
 
     #[test]
-    fn stop_tells_the_owner_and_begins_the_first_transcription_only() {
+    fn stop_tells_the_owner_and_finishes_the_capture_without_asking_a_model() {
         let (state, actions) = step(recording(1), Event::Stop { id: 1 });
-        assert_eq!(state, transcribing(1));
+        assert_eq!(state, finishing(1));
         assert_eq!(
             actions,
-            vec![
-                signal(1, Signal::Transcribing),
-                Action::BeginTranscription { name: "a".into() }
-            ]
+            vec![signal(1, Signal::Transcribing), Action::FinishCapture]
         );
+    }
+
+    #[test]
+    fn the_captured_audio_begins_the_first_transcription_with_the_audio() {
+        let (state, actions) = step(finishing(1), captured(1));
+        assert_eq!(state, transcribing(1));
+        assert_eq!(actions, vec![begin("a")]);
+    }
+
+    #[test]
+    fn a_rewrite_begins_its_transcription_with_no_text_before() {
+        let state = State::Finishing {
+            id: 1,
+            owner: ":1.7".into(),
+            kind: rewrite(),
+            order: order(),
+        };
+        let (state, actions) = step(state, captured(1));
+        assert_eq!(state, transcribing_rewrite(1));
+        assert_eq!(
+            actions,
+            vec![Action::BeginTranscription {
+                name: "a".into(),
+                audio: AUDIO.clone(),
+                before: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_capture_with_no_speech_ends_the_session_with_empty_candidates_and_asks_no_model() {
+        let event = Event::Captured { id: 1, audio: None };
+        assert_eq!(
+            step(finishing(1), event),
+            (State::Idle, vec![candidates(1, &[])])
+        );
+    }
+
+    #[test]
+    fn a_capture_failure_while_finishing_fails_the_session() {
+        let event = Event::CaptureFailed {
+            id: 1,
+            message: "no capture".into(),
+        };
+        assert_eq!(
+            step(finishing(1), event),
+            (State::Idle, vec![failed(1, "no capture")])
+        );
+    }
+
+    #[test]
+    fn choose_while_finishing_is_a_cancel_and_more_does_nothing() {
+        assert_eq!(
+            step(finishing(1), Event::Choose { id: 1, index: 0 }),
+            step(finishing(1), Event::Cancel { id: 1 })
+        );
+        assert_eq!(
+            step(finishing(1), Event::Cancel { id: 1 }),
+            (State::Idle, vec![])
+        );
+        assert_eq!(
+            step(finishing(1), Event::More { id: 1 }),
+            (finishing(1), vec![])
+        );
+    }
+
+    #[test]
+    fn a_capture_that_ends_after_a_new_start_is_dropped() {
+        let (state, _) = step(finishing(1), start(2));
+        assert_eq!(step(state, captured(1)), (recording(2), vec![]));
     }
 
     #[test]
@@ -801,12 +1021,14 @@ mod tests {
                 id: 9,
                 message: "x".into(),
             },
+            captured(9),
             heard(9, "a", "x"),
             heard(9, "b", "x"),
             refined(9, &["x"]),
         ];
         let states = [
             recording(1),
+            finishing(1),
             transcribing(1),
             rewriting(1),
             first_shown(1),
@@ -834,13 +1056,167 @@ mod tests {
     }
 
     #[test]
-    fn nothing_heard_or_a_failed_first_transcription_ends_the_session() {
+    fn an_empty_first_transcript_begins_the_second_on_the_same_audio_and_emits_nothing() {
         let (state, actions) = step(transcribing(1), heard(1, "a", ""));
+        assert_eq!(state, transcribing_after(dictate(), 1, &[], &["b", "c"]));
+        assert_eq!(actions, vec![begin("b")]);
+    }
+
+    #[test]
+    fn a_failed_first_transcription_begins_the_second_and_emits_nothing() {
+        let (state, actions) = step(transcribing(1), heard_error(1, "a"));
+        assert_eq!(state, transcribing_after(dictate(), 0, &["a"], &["b", "c"]));
+        assert_eq!(actions, vec![begin("b")]);
+    }
+
+    #[test]
+    fn the_fallbacks_text_is_the_candidate_and_the_names_before_it_are_not_asked_again() {
+        let state = transcribing_after(dictate(), 1, &["a"], &["c"]);
+        let (state, actions) = step(state, heard(1, "c", "raw"));
+        assert_eq!(
+            state,
+            choosing_with(1, &[("raw", &["c"])], not_asked(&[]), 2, true)
+        );
+        assert_eq!(
+            actions,
+            vec![
+                candidates(1, &[("raw", "c")]),
+                notice(1, &failed_notice("a")),
+                Action::BeginRefinement {
+                    raw: "raw".into(),
+                    context: context()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fallback_leaves_the_names_after_it_for_more_and_the_llm_refines_from_it() {
+        let (state, _) = step(
+            transcribing_after(dictate(), 1, &[], &["b", "c"]),
+            heard(1, "b", "raw"),
+        );
+        assert_eq!(
+            state,
+            choosing_with(1, &[("raw", &["b"])], not_asked(&["c"]), 2, true)
+        );
+        let (state, _) = step(state, refined(1, &["fixed"]));
+        let (state, actions) = step(state, Event::More { id: 1 });
+        assert_eq!(
+            actions,
+            vec![
+                Action::BeginTranscriptions {
+                    names: vec!["c".into()],
+                    audio: AUDIO.clone(),
+                    before: "before".into()
+                },
+                pending(1, 1)
+            ]
+        );
+        let State::Choosing(choosing) = state else {
+            panic!()
+        };
+        assert_eq!(choosing.candidates[1].refined_from.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_failure_notices_follow_the_candidates_and_come_before_the_cut_short_notice() {
+        let state = transcribing_after(dictate(), 0, &["a", "b"], &["c"]);
+        let event = Event::Heard {
+            id: 1,
+            name: "c".into(),
+            outcome: Ok(Transcribed {
+                text: "raw".into(),
+                cut_short: true,
+            }),
+        };
+        let (_, actions) = step(state, event);
+        assert_eq!(
+            actions,
+            vec![
+                candidates(1, &[("raw", "c")]),
+                notice(1, &failed_notice("a")),
+                notice(1, &failed_notice("b")),
+                notice(1, CUT_SHORT),
+                Action::BeginRefinement {
+                    raw: "raw".into(),
+                    context: context()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn every_transcription_empty_ends_the_session_with_empty_candidates() {
+        let (state, _) = step(transcribing(1), heard(1, "a", ""));
+        let (state, actions) = step(state, heard(1, "b", ""));
+        assert_eq!(actions, vec![begin("c")]);
+        let (state, actions) = step(state, heard(1, "c", ""));
         assert_eq!(state, State::Idle);
         assert_eq!(actions, vec![candidates(1, &[])]);
-        let (state, actions) = step(transcribing(1), heard_error(1, "a"));
+    }
+
+    #[test]
+    fn every_transcription_failed_ends_the_session_with_the_last_message() {
+        let (state, _) = step(transcribing(1), heard_error(1, "a"));
+        let (state, _) = step(state, heard_error(1, "b"));
+        let last = Event::Heard {
+            id: 1,
+            name: "c".into(),
+            outcome: Err("last".into()),
+        };
+        let (state, actions) = step(state, last);
         assert_eq!(state, State::Idle);
-        assert_eq!(actions, vec![failed(1, "boom")]);
+        assert_eq!(actions, vec![failed(1, "last")]);
+    }
+
+    #[test]
+    fn a_failure_and_then_an_empty_result_ends_the_session_with_empty_candidates() {
+        let (state, _) = step(transcribing(1), heard_error(1, "a"));
+        let (state, actions) = step(state, heard(1, "b", ""));
+        assert_eq!(actions, vec![begin("c")]);
+        let (state, actions) = step(state, heard_error(1, "c"));
+        assert_eq!(state, State::Idle);
+        assert_eq!(actions, vec![candidates(1, &[])]);
+    }
+
+    #[test]
+    fn a_result_for_a_name_that_is_not_the_one_awaited_is_ignored() {
+        for name in ["b", "c", "x"] {
+            for event in [
+                heard(1, name, "late"),
+                heard(1, name, ""),
+                heard_error(1, name),
+            ] {
+                assert_eq!(step(transcribing(1), event), (transcribing(1), vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_transcript_and_then_a_text_that_is_chosen_credits_the_fallback() {
+        let (state, _) = step(transcribing(1), heard(1, "a", ""));
+        let (state, _) = step(state, heard(1, "b", "raw"));
+        let (state, _) = step(state, refined(1, &[]));
+        assert_eq!(
+            step(state, Event::Choose { id: 1, index: 0 }),
+            (
+                State::Idle,
+                vec![Action::Learn {
+                    names: vec!["b".into()]
+                }]
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_transcription_before_the_text_does_not_count_as_heard() {
+        let (state, _) = step(transcribing(1), heard_error(1, "a"));
+        let (state, _) = step(state, heard(1, "b", "raw"));
+        let State::Choosing(choosing) = state else {
+            panic!()
+        };
+        assert_eq!(choosing.heard, 1);
     }
 
     #[test]
@@ -864,10 +1240,9 @@ mod tests {
         let event = Event::Heard {
             id: 1,
             name: "a".into(),
-            outcome: Ok(Heard {
+            outcome: Ok(Transcribed {
                 text: "raw".into(),
                 cut_short: true,
-                audio: AUDIO.clone(),
             }),
         };
         let (state, actions) = step(transcribing(1), event);
@@ -890,21 +1265,20 @@ mod tests {
         let event = Event::Heard {
             id: 1,
             name: "a".into(),
-            outcome: Ok(Heard {
+            outcome: Ok(Transcribed {
                 text: String::new(),
                 cut_short: true,
-                audio: AUDIO.clone(),
             }),
         };
-        let (_, actions) = step(transcribing(1), event);
+        let only = transcribing_names(1, dictate(), &["a"]);
+        let (_, actions) = step(only, event);
         assert_eq!(actions, vec![candidates(1, &[])]);
         let event = Event::Heard {
             id: 1,
             name: "a".into(),
-            outcome: Ok(Heard {
+            outcome: Ok(Transcribed {
                 text: "do it".into(),
                 cut_short: true,
-                audio: AUDIO.clone(),
             }),
         };
         let (_, actions) = step(transcribing_rewrite(1), event);
@@ -1008,7 +1382,7 @@ mod tests {
             assert_eq!(step(state.clone(), event), (recording(2), vec![]));
         }
         let (state, _) = step(state, Event::Stop { id: 2 });
-        assert_eq!(step(state, heard(1, "b", "late")).0, transcribing(2));
+        assert_eq!(step(state, heard(1, "b", "late")).0, finishing(2));
     }
 
     #[test]
@@ -1048,12 +1422,7 @@ mod tests {
     #[test]
     fn with_one_transcription_more_says_nothing_is_pending_and_runs_nothing() {
         let (state, _) = step(
-            State::Transcribing {
-                id: 1,
-                owner: ":1.7".into(),
-                kind: dictate(),
-                order: vec!["a".into()],
-            },
+            transcribing_names(1, dictate(), &["a"]),
             heard(1, "a", "raw"),
         );
         let (state, actions) = step(state, Event::More { id: 1 });
@@ -1070,7 +1439,7 @@ mod tests {
 
     #[test]
     fn more_while_transcribing_or_rewriting_does_nothing() {
-        for state in [transcribing(1), rewriting(1), recording(1)] {
+        for state in [transcribing(1), rewriting(1), recording(1), finishing(1)] {
             assert_eq!(step(state.clone(), Event::More { id: 1 }), (state, vec![]));
         }
     }
@@ -1331,7 +1700,15 @@ mod tests {
         );
         assert_eq!(actions, vec![Action::OpenCapture]);
         let (state, _) = step(state, Event::Stop { id: 1 });
-        assert_eq!(state, transcribing_rewrite(1));
+        assert_eq!(
+            state,
+            State::Finishing {
+                id: 1,
+                owner: ":1.7".into(),
+                kind: rewrite(),
+                order: order()
+            }
+        );
     }
 
     #[test]
@@ -1351,11 +1728,38 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_with_nothing_heard_or_a_failed_transcription_stops_at_once() {
+    fn a_rewrite_falls_back_like_a_dictation_and_takes_its_instruction_from_the_fallback() {
         let (state, actions) = step(transcribing_rewrite(1), heard(1, "a", ""));
+        assert_eq!(state, transcribing_after(rewrite(), 1, &[], &["b", "c"]));
+        assert_eq!(
+            actions,
+            vec![Action::BeginTranscription {
+                name: "b".into(),
+                audio: AUDIO.clone(),
+                before: String::new()
+            }]
+        );
+        let (state, actions) = step(state, heard(1, "b", "translate"));
+        assert_eq!(state, rewriting(1));
+        assert_eq!(
+            actions,
+            vec![
+                signal(1, Signal::Instruction("translate".into())),
+                Action::BeginRewrite {
+                    selection: Selection("chosen".into()),
+                    instruction: "translate".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rewrite_with_nothing_heard_or_every_transcription_failed_stops() {
+        let only = transcribing_names(1, rewrite(), &["a"]);
+        let (state, actions) = step(only.clone(), heard(1, "a", ""));
         assert_eq!(state, State::Idle);
         assert_eq!(actions, vec![candidates(1, &[])]);
-        let (state, actions) = step(transcribing_rewrite(1), heard_error(1, "a"));
+        let (state, actions) = step(only, heard_error(1, "a"));
         assert_eq!(state, State::Idle);
         assert_eq!(actions, vec![failed(1, "boom")]);
     }
