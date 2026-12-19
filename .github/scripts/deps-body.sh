@@ -48,7 +48,7 @@ echo
 
 echo '## Build closure'
 echo
-echo 'The versions of the derivations that sstt-daemon, sstt-addon, speech-cpp and speech-cpp-vulkan are built from, with sources, patches and crates left out.'
+echo 'The versions of the derivations the packages are built from, with sources, patches and crates left out.'
 echo
 echo '```'
 # The drvPaths of the packages the home-manager module installs; the models are in nvfetcher above
