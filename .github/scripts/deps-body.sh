@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The body of the pull request of deps-pr.yml: what changed in the working tree against HEAD,
-# in flake.lock, in nix/_sources/generated.json and in Cargo.lock, and the files.
+# in flake.lock, in nix/_sources/generated.json, in the derivations the packages are built from
+# and in Cargo.lock, and the files.
 # Usage: deps-body.sh <snapshot> <cooldown>   (in the root of the checkout, with the changes staged)
 set -euo pipefail
 
@@ -45,12 +46,25 @@ join -t $'\t' -a 1 -a 2 -e '(none)' -o 0,1.2,2.2,1.3,2.3 \
 echo '```'
 echo
 
+echo '## Build closure'
+echo
+echo 'The versions of the derivations that sstt-daemon, sstt-addon, speech-cpp and speech-cpp-vulkan are built from, with sources, patches and crates left out.'
+echo
+echo '```'
+# The drvPaths of the packages the home-manager module installs; the models are in nvfetcher above
+drv_paths='p: map (n: p.${n}.drvPath) [ "sstt-daemon" "sstt-addon" "speech-cpp" "speech-cpp-vulkan" ]'
+old_drvs=$(nix eval --json "git+file://$PWD?rev=$(git rev-parse HEAD)#packages.x86_64-linux" --apply "$drv_paths" | jq -r 'join(" ")')
+new_drvs=$(nix eval --json .#packages.x86_64-linux --apply "$drv_paths" | jq -r 'join(" ")')
+python3 -I "$here/versions-diff.py" nix "$old_drvs" "$new_drvs"
+echo '```'
+echo
+
 echo '## Crates'
 echo
 echo 'Semver-compatible updates only: a major version needs a change of a Cargo.toml.'
 echo
 echo '```'
-python3 -I "$here/cargo-lock-diff.py" "$old/Cargo.lock" Cargo.lock
+python3 -I "$here/versions-diff.py" cargo "$old/Cargo.lock" Cargo.lock
 echo '```'
 echo
 
