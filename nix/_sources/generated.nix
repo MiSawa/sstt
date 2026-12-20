@@ -48,13 +48,13 @@
   };
   speech-cpp = {
     pname = "speech-cpp";
-    version = "v0.18.1";
+    version = "v0.20.0";
     src = fetchFromGitHub {
       owner = "nyosegawa";
       repo = "speech.cpp";
-      rev = "v0.18.1";
+      rev = "v0.20.0";
       fetchSubmodules = true;
-      sha256 = "sha256-v5Q+npx5qWFQJZ1MLXqTsrRGwC8LBU0C2tfclbswUsI=";
+      sha256 = "sha256-VgWjb0nVb8IAI9C8lWJ8sXl14fIz+quYqBZI8goYG1w=";
     };
   };
 }
