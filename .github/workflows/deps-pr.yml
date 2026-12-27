@@ -55,7 +55,7 @@ jobs:
           echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
       # No free-disk-space: nothing is built, and `--filter '^$'` fetches nothing.
       - if: steps.pick.outputs.snapshot
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - if: steps.pick.outputs.snapshot
         env:
           NIX_CONFIG: access-tokens = github.com=${{ github.token }}
