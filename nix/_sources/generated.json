@@ -88,11 +88,11 @@
             "name": null,
             "owner": "nyosegawa",
             "repo": "speech.cpp",
-            "rev": "v0.18.1",
-            "sha256": "sha256-v5Q+npx5qWFQJZ1MLXqTsrRGwC8LBU0C2tfclbswUsI=",
+            "rev": "v0.20.1",
+            "sha256": "sha256-xDGlmBvD7kU3Dw/2repAevgfufpGIwUv/hSoSIIuHbo=",
             "sparseCheckout": [],
             "type": "github"
         },
-        "version": "v0.18.1"
+        "version": "v0.20.1"
     }
 }
