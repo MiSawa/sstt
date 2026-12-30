@@ -70,8 +70,8 @@
           default = { };
           example = lib.literalExpression ''
             {
-              haas-ja = {
-                model = config.services.sstt.models.haas-ja;
+              haas-ja-1 = {
+                model = config.services.sstt.models.haas-ja-1;
                 priority = 1;
                 options.language = "ja";
               };
@@ -107,11 +107,11 @@
           [
             {
               assertion = cfg.stt != { };
-              message = "services.sstt.stt is empty: add a transcription, e.g. stt.haas-ja.model = config.services.sstt.models.haas-ja;";
+              message = "services.sstt.stt is empty: add a transcription, e.g. stt.haas-ja-1.model = config.services.sstt.models.haas-ja-1;";
             }
             {
               assertion = noModel == [ ];
-              message = "services.sstt.stt: worker entries without `model`: ${lib.concatStringsSep ", " noModel}; set it, e.g. config.services.sstt.models.haas-ja";
+              message = "services.sstt.stt: worker entries without `model`: ${lib.concatStringsSep ", " noModel}; set it, e.g. config.services.sstt.models.haas-ja-1";
             }
           ];
 

@@ -21,8 +21,8 @@
               };
               services.sstt = {
                 enable = true;
-                stt.haas-ja = {
-                  model = config.services.sstt.models.haas-ja;
+                stt.haas-ja-1 = {
+                  model = config.services.sstt.models.haas-ja-1;
                   options.language = "ja";
                 };
               }

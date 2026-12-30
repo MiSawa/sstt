@@ -30,12 +30,20 @@
       sha256 = "sha256-XGl8JVQE4t/ABsllANNNtnfyx1AXIGX1/x/zzpgvxnI=";
     };
   };
-  model-haas-ja = {
-    pname = "model-haas-ja";
+  model-haas-ja-1 = {
+    pname = "model-haas-ja-1";
     version = "8cd7a68b89e6e602a8dbad980d0e048cdd998169";
     src = fetchurl {
       url = "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/8cd7a68b89e6e602a8dbad980d0e048cdd998169/Haas-616M-ja-v1.0-Q8_0.gguf";
       sha256 = "sha256-zV9gsvHEEUBLg/ykpl484wom2elRtqNGUp5l8idYr+s=";
+    };
+  };
+  model-haas-ja-1_5 = {
+    pname = "model-haas-ja-1_5";
+    version = "ddee7137f2df76c246607664c136d2a29aba30a2";
+    src = fetchurl {
+      url = "https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF/resolve/ddee7137f2df76c246607664c136d2a29aba30a2/Haas-629M-ja-v1.5-Q8_0.gguf";
+      sha256 = "sha256-M+lp1mCef1EbK9rbvjJjDOhuxo8XnJ2O5RY50HrqKUs=";
     };
   };
   model-qwen3-asr-0_6b = {

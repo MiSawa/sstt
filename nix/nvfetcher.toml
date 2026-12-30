@@ -3,9 +3,13 @@ src.github = "nyosegawa/speech.cpp"
 fetch.github = "nyosegawa/speech.cpp"
 git.fetchSubmodules = true
 
-[model-haas-ja]
+[model-haas-ja-1]
 src.cmd = "git ls-remote https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF refs/heads/main | cut -f1"
 fetch.url = "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/$ver/Haas-616M-ja-v1.0-Q8_0.gguf"
+
+[model-haas-ja-1_5]
+src.cmd = "git ls-remote https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF refs/heads/main | cut -f1"
+fetch.url = "https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF/resolve/$ver/Haas-629M-ja-v1.5-Q8_0.gguf"
 
 [model-qwen3-asr-0_6b]
 src.cmd = "git ls-remote https://huggingface.co/sakasegawa/Qwen3-ASR-0.6B-GGUF refs/heads/main | cut -f1"

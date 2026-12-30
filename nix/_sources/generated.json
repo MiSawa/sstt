@@ -44,11 +44,11 @@
         },
         "version": "4155e4a616703c5ca9c62e75b3fb73c12abaaecf"
     },
-    "model-haas-ja": {
+    "model-haas-ja-1": {
         "cargoLock": null,
         "date": null,
         "extract": null,
-        "name": "model-haas-ja",
+        "name": "model-haas-ja-1",
         "passthru": null,
         "pinned": false,
         "src": {
@@ -58,6 +58,21 @@
             "url": "https://huggingface.co/sakasegawa/Haas-ja-v1.0-GGUF/resolve/8cd7a68b89e6e602a8dbad980d0e048cdd998169/Haas-616M-ja-v1.0-Q8_0.gguf"
         },
         "version": "8cd7a68b89e6e602a8dbad980d0e048cdd998169"
+    },
+    "model-haas-ja-1_5": {
+        "cargoLock": null,
+        "date": null,
+        "extract": null,
+        "name": "model-haas-ja-1_5",
+        "passthru": null,
+        "pinned": false,
+        "src": {
+            "name": null,
+            "sha256": "sha256-M+lp1mCef1EbK9rbvjJjDOhuxo8XnJ2O5RY50HrqKUs=",
+            "type": "url",
+            "url": "https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF/resolve/ddee7137f2df76c246607664c136d2a29aba30a2/Haas-629M-ja-v1.5-Q8_0.gguf"
+        },
+        "version": "ddee7137f2df76c246607664c136d2a29aba30a2"
     },
     "model-qwen3-asr-0_6b": {
         "cargoLock": null,
